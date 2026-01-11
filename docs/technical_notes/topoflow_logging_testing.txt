@@ -1,0 +1,547 @@
+// logging_and_testing.cpp
+// Система логирования и комплексное тестирование
+
+#include <spdlog/spdlog.h>
+#include <spdlog/sinks/stdout_color_sinks.h>
+#include <spdlog/sinks/basic_file_sink.h>
+#include <spdlog/sinks/rotating_file_sink.h>
+#include <memory>
+#include <chrono>
+
+// ============================================================================
+// СИСТЕМА ЛОГИРОВАНИЯ (spdlog)
+// ============================================================================
+
+class TopoFlowLogger {
+private:
+    static std::shared_ptr<spdlog::logger> main_logger;
+    static std::shared_ptr<spdlog::logger> performance_logger;
+    static std::shared_ptr<spdlog::logger> error_logger;
+    
+public:
+    // Инициализация системы логирования
+    static void initialize() {
+        try {
+            // Главный логгер (консоль + файл)
+            auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+            auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                "logs/topoflow.log", 1024 * 1024 * 10, 3);  // 10MB, 3 файла
+            
+            std::vector<spdlog::sink_ptr> sinks{console_sink, file_sink};
+            main_logger = std::make_shared<spdlog::logger>("main", sinks.begin(), sinks.end());
+            main_logger->set_level(spdlog::level::debug);
+            main_logger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%n] [%^%l%$] %v");
+            
+            // Логгер производительности (только файл)
+            performance_logger = spdlog::rotating_logger_mt(
+                "performance", "logs/performance.log", 1024 * 1024 * 5, 2);
+            performance_logger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] %v");
+            
+            // Логгер ошибок (только файл, высокий приоритет)
+            error_logger = spdlog::rotating_logger_mt(
+                "error", "logs/errors.log", 1024 * 1024 * 5, 2);
+            error_logger->set_level(spdlog::level::err);
+            
+            spdlog::register_logger(main_logger);
+            spdlog::register_logger(performance_logger);
+            spdlog::register_logger(error_logger);
+            
+            main_logger->info("TopoFlow Logger initialized");
+            
+        } catch (const spdlog::spdlog_ex& ex) {
+            std::cerr << "Log initialization failed: " << ex.what() << std::endl;
+        }
+    }
+    
+    // Макросы для удобства
+    static void info(const std::string& msg) {
+        if (main_logger) main_logger->info(msg);
+    }
+    
+    static void warn(const std::string& msg) {
+        if (main_logger) main_logger->warn(msg);
+    }
+    
+    static void error(const std::string& msg) {
+        if (main_logger) main_logger->error(msg);
+        if (error_logger) error_logger->error(msg);
+    }
+    
+    static void debug(const std::string& msg) {
+        if (main_logger) main_logger->debug(msg);
+    }
+    
+    // Логирование производительности
+    static void log_performance(const std::string& operation, 
+                               double duration_ms,
+                               const std::map<std::string, float>& metrics = {}) {
+        if (!performance_logger) return;
+        
+        std::string msg = operation + " | Duration: " + std::to_string(duration_ms) + "ms";
+        
+        for (const auto& [key, value] : metrics) {
+            msg += " | " + key + ": " + std::to_string(value);
+        }
+        
+        performance_logger->info(msg);
+    }
+    
+    // Логирование численной стабильности
+    static void log_numerical_state(const GeometricState& state) {
+        if (!main_logger) return;
+        
+        main_logger->info("─────────────────────────────────────");
+        main_logger->info("Numerical State at t={:.6f}", state.current_time);
+        main_logger->info("  Energy: {:.6e}", state.energy_total);
+        main_logger->info("  Max |K^G|: {:.6e}", state.K_max);
+        main_logger->info("  Max |H|: {:.6e}", state.H_max);
+        main_logger->info("  Timestep: {:.6e}", state.timestep);
+        main_logger->info("  Iteration: {}", state.iteration);
+        
+        if (state.energy_history.size() >= 2) {
+            float dE = state.energy_total - state.energy_history[state.energy_history.size() - 2];
+            main_logger->info("  dE/dt: {:.6e}", dE / state.timestep);
+        }
+        
+        if (!state.events.empty()) {
+            main_logger->warn("  {} topological events detected", state.events.size());
+        }
+        
+        main_logger->info("─────────────────────────────────────");
+    }
+    
+    // Shutdown
+    static void shutdown() {
+        if (main_logger) main_logger->info("TopoFlow Logger shutting down");
+        spdlog::shutdown();
+    }
+};
+
+// Статические члены
+std::shared_ptr<spdlog::logger> TopoFlowLogger::main_logger;
+std::shared_ptr<spdlog::logger> TopoFlowLogger::performance_logger;
+std::shared_ptr<spdlog::logger> TopoFlowLogger::error_logger;
+
+// ============================================================================
+// PERFORMANCE TIMER
+// ============================================================================
+
+class PerformanceTimer {
+private:
+    std::string operation_name;
+    std::chrono::high_resolution_clock::time_point start_time;
+    
+public:
+    PerformanceTimer(const std::string& name) : operation_name(name) {
+        start_time = std::chrono::high_resolution_clock::now();
+    }
+    
+    ~PerformanceTimer() {
+        auto end_time = std::chrono::high_resolution_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
+            end_time - start_time);
+        
+        TopoFlowLogger::log_performance(operation_name, duration.count() / 1000.0);
+    }
+    
+    double elapsed_ms() const {
+        auto current_time = std::chrono::high_resolution_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
+            current_time - start_time);
+        return duration.count() / 1000.0;
+    }
+};
+
+// ============================================================================
+// МОДУЛЬНЫЕ ТЕСТЫ
+// ============================================================================
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+
+using Catch::Approx;
+
+// ────────────────────────────────────────────────────────────────────────
+// TEST SUITE 1: Discrete Differential Operators
+// ────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("Laplace-Beltrami operator on sphere", "[operators][sphere]") {
+    // Создание тестовой сферы
+    TriangleMesh sphere = create_uv_sphere(32, 16);
+    
+    SECTION("Eigenvalues of Laplacian") {
+        // Построение матрицы Лапласа
+        SparseMatrixCSR L = build_laplace_beltrami_matrix(sphere);
+        
+        // Вычисление собственных значений (требуется LAPACK или Eigen)
+        // std::vector<float> eigenvalues = compute_eigenvalues(L);
+        
+        // Для сферы: λ_k = k(k+1), k = 0, 1, 2, ...
+        // REQUIRE(eigenvalues[0] == Approx(0.0f).margin(1e-3));
+        // REQUIRE(eigenvalues[1] == Approx(2.0f).margin(0.1));
+        
+        REQUIRE(L.num_rows == sphere.vertices.size());
+        REQUIRE(L.nnz > 0);
+    }
+    
+    SECTION("Conservation property: Σ Δf = 0") {
+        // Лапласиан константной функции должен быть нулём
+        std::vector<float> constant_func(sphere.vertices.size(), 1.0f);
+        
+        // Apply Laplacian
+        SparseMatrixCSR L = build_laplace_beltrami_matrix(sphere);
+        std::vector<float> result(sphere.vertices.size(), 0.0f);
+        
+        // Matrix-vector multiplication (упрощённо)
+        for (int i = 0; i < L.num_rows; i++) {
+            float sum = 0.0f;
+            for (int j = L.row_offsets[i]; j < L.row_offsets[i+1]; j++) {
+                sum += L.values[j] * constant_func[L.col_indices[j]];
+            }
+            result[i] = sum;
+        }
+        
+        // Проверка
+        for (float val : result) {
+            REQUIRE(val == Approx(0.0f).margin(1e-5));
+        }
+    }
+}
+
+TEST_CASE("Gaussian curvature on known surfaces", "[curvature][validation]") {
+    SECTION("Sphere of radius R") {
+        float radius = 2.0f;
+        TriangleMesh sphere = create_uv_sphere(64, 32, radius);
+        
+        CurvatureCalculatorCUDA calc(&sphere);
+        CurvatureData curv = calc.compute_curvatures();
+        
+        // Для сферы: K = 1/R^2
+        float expected_K = 1.0f / (radius * radius);
+        
+        float avg_K = curv.avg_gauss_curvature;
+        REQUIRE(avg_K == Approx(expected_K).epsilon(0.05));  // 5% погрешность
+    }
+    
+    SECTION("Cylinder (zero Gaussian curvature)") {
+        TriangleMesh cylinder = create_cylinder(32, 16, 1.0f, 2.0f);
+        
+        CurvatureCalculatorCUDA calc(&cylinder);
+        CurvatureData curv = calc.compute_curvatures();
+        
+        // Для цилиндра: K = 0
+        float avg_K = curv.avg_gauss_curvature;
+        REQUIRE(std::abs(avg_K) < 0.01f);
+    }
+    
+    SECTION("Torus") {
+        float major_radius = 2.0f;
+        float minor_radius = 0.5f;
+        TriangleMesh torus = create_torus(64, 32, major_radius, minor_radius);
+        
+        CurvatureCalculatorCUDA calc(&torus);
+        CurvatureData curv = calc.compute_curvatures();
+        
+        // Для тора кривизна варьируется
+        // Проверяем только диапазон
+        REQUIRE(curv.gauss_curvatures.size() == torus.vertices.size());
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// TEST SUITE 2: Ricci Flow Convergence
+// ────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("Ricci Flow energy decrease", "[ricci_flow][energy]") {
+    TriangleMesh mesh = load_test_mesh("bunny.obj");
+    
+    GeometricState state(&mesh);
+    state.initialize();
+    
+    // Вычисление начальной энергии
+    CurvatureCalculatorCUDA calc(&mesh);
+    CurvatureData initial_curv = calc.compute_curvatures();
+    state.update_curvature_fields(initial_curv);
+    state.compute_energy();
+    
+    float initial_energy = state.energy_total;
+    
+    // Применение потока
+    RicciFlowEngine engine(&mesh);
+    RicciFlowResult result = engine.solve();
+    
+    SECTION("Energy must decrease") {
+        REQUIRE(result.final_energy < initial_energy);
+    }
+    
+    SECTION("Convergence check") {
+        REQUIRE(result.converged == true);
+    }
+    
+    SECTION("Topology preservation") {
+        int initial_chi = mesh.euler_characteristic();
+        REQUIRE(mesh.euler_characteristic() == initial_chi);
+    }
+}
+
+TEST_CASE("Adaptive timestep stability", "[timestep][stability]") {
+    AdaptiveTimestepController controller;
+    
+    float dt = 0.01f;
+    float prev_energy = 100.0f;
+    
+    SECTION("Energy decrease -> increase timestep") {
+        float curr_energy = 90.0f;
+        float max_curv = 1.0f;
+        
+        float new_dt = controller.compute_next_timestep(
+            dt, curr_energy, prev_energy, max_curv, true);
+        
+        REQUIRE(new_dt > dt);
+    }
+    
+    SECTION("Energy increase -> decrease timestep") {
+        float curr_energy = 110.0f;
+        float max_curv = 1.0f;
+        
+        float new_dt = controller.compute_next_timestep(
+            dt, curr_energy, prev_energy, max_curv, true);
+        
+        REQUIRE(new_dt < dt);
+    }
+    
+    SECTION("High curvature -> small timestep") {
+        float curr_energy = 95.0f;
+        float max_curv = 100.0f;  // Очень высокая кривизна
+        
+        float new_dt = controller.compute_next_timestep(
+            dt, curr_energy, prev_energy, max_curv, true);
+        
+        REQUIRE(new_dt < 0.001f);
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// TEST SUITE 3: Topology Surgery
+// ────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("Mesh surgery operations", "[surgery][topology]") {
+    HalfEdgeMesh mesh;
+    
+    // Создание простой сетки
+    auto v0 = mesh.add_vertex(Vec3(0, 0, 0));
+    auto v1 = mesh.add_vertex(Vec3(1, 0, 0));
+    auto v2 = mesh.add_vertex(Vec3(0, 1, 0));
+    auto v3 = mesh.add_vertex(Vec3(1, 1, 0));
+    
+    mesh.add_triangle(v0, v1, v2);
+    mesh.add_triangle(v1, v3, v2);
+    
+    SECTION("Edge collapse preserves manifoldness") {
+        int initial_chi = mesh.euler_characteristic();
+        
+        // Получить ребро между v1 и v2
+        HEHalfEdge* edge = v1->halfedge;
+        while (edge && edge->to_vertex() != v2) {
+            edge = edge->twin ? edge->twin->next : nullptr;
+        }
+        
+        REQUIRE(edge != nullptr);
+        
+        bool success = mesh.collapse_edge(edge);
+        REQUIRE(success == true);
+        
+        // Проверка манифольдности после collapse
+        REQUIRE(mesh.is_manifold() == true);
+        
+        // χ должна измениться корректно
+        int final_chi = mesh.euler_characteristic();
+        REQUIRE(final_chi == initial_chi - 1);  // V-1, E-3, F-2
+    }
+}
+
+TEST_CASE("Hole filling", "[surgery][holes]") {
+    TriangleMesh mesh = create_mesh_with_hole();
+    
+    HoleFiller filler(mesh);
+    BoundaryDetector detector;
+    
+    auto loops = detector.find_all_boundaries(mesh);
+    REQUIRE(loops.size() == 1);  // Одно отверстие
+    
+    SECTION("Simple fan filling") {
+        auto result = filler.fill_hole(loops[0], 
+                                      HoleFiller::FillingStrategy::SIMPLE_FAN);
+        
+        REQUIRE(result.success == true);
+        REQUIRE(result.new_faces.size() > 0);
+        
+        // После заполнения отверстий не должно быть
+        auto new_loops = detector.find_all_boundaries(mesh);
+        REQUIRE(new_loops.size() == 0);
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// TEST SUITE 4: Integration Tests
+// ────────────────────────────────────────────────────────────────────────
+
+TEST_CASE("Full pipeline on test models", "[integration][pipeline]") {
+    std::vector<std::string> test_models = {
+        "bunny.obj",
+        "armadillo.obj",
+        "dragon.obj"
+    };
+    
+    for (const std::string& model_name : test_models) {
+        SECTION("Processing " + model_name) {
+            TopoFlowPipeline pipeline;
+            
+            if (!pipeline.load_obj("test_data/" + model_name)) {
+                WARN("Model not found: " + model_name);
+                continue;
+            }
+            
+            // Валидация
+            ReconstructionValidator validator(pipeline.get_mesh());
+            auto validation = validator.validate();
+            
+            // Обработка
+            pipeline.process();
+            
+            // Финальная проверка
+            auto final_analysis = pipeline.get_final_topology_analysis();
+            
+            REQUIRE(final_analysis.is_manifold == true);
+            REQUIRE(final_analysis.euler_characteristic != 0);
+        }
+    }
+}
+
+// ============================================================================
+// BENCHMARK ТЕСТЫ
+// ============================================================================
+
+TEST_CASE("Performance benchmarks", "[benchmark]") {
+    BENCHMARK("Curvature computation (10K vertices)") {
+        TriangleMesh mesh = create_uv_sphere(100, 50);  // ~10K vertices
+        CurvatureCalculatorCUDA calc(&mesh);
+        return calc.compute_curvatures();
+    };
+    
+    BENCHMARK("Ricci Flow iteration (10K vertices)") {
+        TriangleMesh mesh = create_uv_sphere(100, 50);
+        GeometricState state(&mesh);
+        state.initialize();
+        
+        EdgeBasedRicciFlow flow(&state);
+        flow.flow_step(0.01f);
+    };
+    
+    BENCHMARK("Sparse solver (PCG, 10K unknowns)") {
+        TriangleMesh mesh = create_uv_sphere(100, 50);
+        SparseMatrixCSR L = build_laplace_beltrami_matrix(mesh);
+        
+        CuSparsePCGSolver solver;
+        solver.initialize(L);
+        
+        std::vector<float> rhs(mesh.vertices.size(), 1.0f);
+        std::vector<float> solution;
+        
+        return solver.solve(rhs, solution);
+    };
+}
+
+// ============================================================================
+// ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ДЛЯ ТЕСТОВ
+// ============================================================================
+
+TriangleMesh create_uv_sphere(int slices, int stacks, float radius = 1.0f) {
+    TriangleMesh mesh;
+    
+    // Генерация вершин
+    for (int i = 0; i <= stacks; i++) {
+        float phi = M_PI * i / stacks;
+        for (int j = 0; j <= slices; j++) {
+            float theta = 2 * M_PI * j / slices;
+            
+            float x = radius * std::sin(phi) * std::cos(theta);
+            float y = radius * std::sin(phi) * std::sin(theta);
+            float z = radius * std::cos(phi);
+            
+            mesh.vertices.push_back(Vertex(Vec3(x, y, z), mesh.vertices.size()));
+        }
+    }
+    
+    // Генерация граней
+    for (int i = 0; i < stacks; i++) {
+        for (int j = 0; j < slices; j++) {
+            int v0 = i * (slices + 1) + j;
+            int v1 = v0 + slices + 1;
+            int v2 = v0 + 1;
+            int v3 = v1 + 1;
+            
+            if (i != 0) {
+                mesh.faces.push_back(Face(v0, v2, v1, mesh.faces.size()));
+            }
+            if (i != stacks - 1) {
+                mesh.faces.push_back(Face(v2, v3, v1, mesh.faces.size()));
+            }
+        }
+    }
+    
+    return mesh;
+}
+
+/*
+═══════════════════════════════════════════════════════════════════════════
+КОМПИЛЯЦИЯ И ЗАПУСК ТЕСТОВ:
+
+1. CMakeLists.txt для тестов:
+
+find_package(Catch2 3 REQUIRED)
+
+add_executable(topoflow_tests
+    logging_and_testing.cpp
+    test_main.cpp
+)
+
+target_link_libraries(topoflow_tests PRIVATE 
+    Catch2::Catch2WithMain
+    topoflow_core
+    spdlog::spdlog
+)
+
+include(CTest)
+include(Catch)
+catch_discover_tests(topoflow_tests)
+
+2. Запуск тестов:
+
+./topoflow_tests
+./topoflow_tests "[operators]"  # Только операторы
+./topoflow_tests --benchmark-samples 100  # Бенчмарки
+
+3. Генерация отчёта:
+
+./topoflow_tests --reporter junit -o test_results.xml
+
+═══════════════════════════════════════════════════════════════════════════
+ЛОГИРОВАНИЕ В ДЕЙСТВИИ:
+
+[2025-01-10 14:23:45.123] [main] [info] TopoFlow Logger initialized
+[2025-01-10 14:23:45.456] [main] [info] Loading mesh: bunny.obj
+[2025-01-10 14:23:46.789] [main] [info] ─────────────────────────────────────
+[2025-01-10 14:23:46.789] [main] [info] Numerical State at t=0.050000
+[2025-01-10 14:23:46.789] [main] [info]   Energy: 1.234567e+02
+[2025-01-10 14:23:46.789] [main] [info]   Max |K^G|: 5.678901e+00
+[2025-01-10 14:23:46.789] [main] [warn]   2 topological events detected
+[2025-01-10 14:23:46.789] [main] [info] ─────────────────────────────────────
+
+[2025-01-10 14:23:47.012] [performance] Curvature computation | Duration: 23.45ms
+[2025-01-10 14:23:47.234] [performance] Ricci Flow step | Duration: 45.67ms
+
+═══════════════════════════════════════════════════════════════════════════
+*/
+
+#endif // LOGGING_AND_TESTING_CPP

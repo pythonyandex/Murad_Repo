@@ -1,0 +1,234 @@
+// mesh_structures.h
+// Базовые структуры данных для представления треугольных сеток
+
+#ifndef MESH_STRUCTURES_H
+#define MESH_STRUCTURES_H
+
+#include <vector>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <cmath>
+#include <cuda_runtime.h>
+
+// Векторные типы для CPU/GPU
+struct Vec3 {
+    float x, y, z;
+    
+    __host__ __device__ Vec3() : x(0), y(0), z(0) {}
+    __host__ __device__ Vec3(float x, float y, float z) : x(x), y(y), z(z) {}
+    
+    __host__ __device__ Vec3 operator+(const Vec3& v) const {
+        return Vec3(x + v.x, y + v.y, z + v.z);
+    }
+    
+    __host__ __device__ Vec3 operator-(const Vec3& v) const {
+        return Vec3(x - v.x, y - v.y, z - v.z);
+    }
+    
+    __host__ __device__ Vec3 operator*(float s) const {
+        return Vec3(x * s, y * s, z * s);
+    }
+    
+    __host__ __device__ float dot(const Vec3& v) const {
+        return x * v.x + y * v.y + z * v.z;
+    }
+    
+    __host__ __device__ Vec3 cross(const Vec3& v) const {
+        return Vec3(
+            y * v.z - z * v.y,
+            z * v.x - x * v.z,
+            x * v.y - y * v.x
+        );
+    }
+    
+    __host__ __device__ float length() const {
+        return sqrtf(x * x + y * y + z * z);
+    }
+    
+    __host__ __device__ Vec3 normalized() const {
+        float len = length();
+        return len > 1e-8f ? (*this * (1.0f / len)) : Vec3(0, 0, 0);
+    }
+};
+
+// Треугольная грань
+struct Face {
+    int v[3];  // Индексы вершин
+    int id;
+    
+    Face() : id(-1) { v[0] = v[1] = v[2] = -1; }
+    Face(int v0, int v1, int v2, int face_id = -1) : id(face_id) {
+        v[0] = v0; v[1] = v1; v[2] = v2;
+    }
+};
+
+// Ребро (для half-edge структуры)
+struct HalfEdge {
+    int vertex;        // Целевая вершина
+    int face;          // Грань слева от ребра
+    int next;          // Следующее полуребро в грани
+    int prev;          // Предыдущее полуребро в грани
+    int twin;          // Противоположное полуребро
+    int id;
+    
+    HalfEdge() : vertex(-1), face(-1), next(-1), prev(-1), twin(-1), id(-1) {}
+};
+
+// Вершина сетки
+struct Vertex {
+    Vec3 position;
+    Vec3 normal;
+    int halfedge;      // Исходящее полуребро
+    int id;
+    bool is_boundary;
+    
+    // Геометрические характеристики
+    float mean_curvature;
+    float gauss_curvature;
+    float voronoi_area;
+    
+    Vertex() : halfedge(-1), id(-1), is_boundary(false),
+               mean_curvature(0), gauss_curvature(0), voronoi_area(0) {}
+    Vertex(const Vec3& pos, int vertex_id = -1) 
+        : position(pos), halfedge(-1), id(vertex_id), is_boundary(false),
+          mean_curvature(0), gauss_curvature(0), voronoi_area(0) {}
+};
+
+// Главный класс треугольной сетки
+class TriangleMesh {
+public:
+    std::vector<Vertex> vertices;
+    std::vector<Face> faces;
+    std::vector<HalfEdge> halfedges;
+    
+    // GPU буферы
+    Vec3* d_vertices;
+    Vec3* d_normals;
+    Face* d_faces;
+    float* d_mean_curvatures;
+    float* d_gauss_curvatures;
+    float* d_voronoi_areas;
+    
+    bool gpu_allocated;
+    
+    TriangleMesh() : d_vertices(nullptr), d_normals(nullptr), d_faces(nullptr),
+                     d_mean_curvatures(nullptr), d_gauss_curvatures(nullptr),
+                     d_voronoi_areas(nullptr), gpu_allocated(false) {}
+    
+    ~TriangleMesh() {
+        free_gpu_memory();
+    }
+    
+    // Построение half-edge структуры из граней
+    void build_halfedge_structure();
+    
+    // Выделение памяти на GPU
+    void allocate_gpu_memory();
+    
+    // Освобождение памяти GPU
+    void free_gpu_memory();
+    
+    // Копирование данных CPU -> GPU
+    void upload_to_gpu();
+    
+    // Копирование данных GPU -> CPU
+    void download_from_gpu();
+    
+    // Базовые геометрические свойства
+    float compute_surface_area() const;
+    float compute_volume() const;
+    void compute_bounding_box(Vec3& min_pt, Vec3& max_pt) const;
+    
+    // Топологические характеристики
+    int euler_characteristic() const {
+        return (int)vertices.size() - (int)halfedges.size()/2 + (int)faces.size();
+    }
+    
+    int genus() const {
+        int chi = euler_characteristic();
+        return 1 - chi / 2;  // Для ориентируемых поверхностей
+    }
+    
+    // Проверка манифольдности
+    bool is_manifold() const;
+    
+    // Проверка замкнутости
+    bool is_closed() const;
+    
+    // Получение соседних вершин
+    std::vector<int> get_vertex_neighbors(int vertex_id) const;
+    
+    // Получение граней, инцидентных вершине
+    std::vector<int> get_vertex_faces(int vertex_id) const;
+    
+    // Вычисление нормали грани
+    Vec3 compute_face_normal(int face_id) const;
+    
+    // Вычисление площади грани
+    float compute_face_area(int face_id) const;
+    
+    // Вычисление нормали вершины (усредненная)
+    Vec3 compute_vertex_normal(int vertex_id) const;
+};
+
+// Структура для хранения результатов кривизны
+struct CurvatureData {
+    std::vector<float> mean_curvatures;
+    std::vector<float> gauss_curvatures;
+    std::vector<float> voronoi_areas;
+    float avg_mean_curvature;
+    float avg_gauss_curvature;
+    
+    CurvatureData(size_t num_vertices) {
+        mean_curvatures.resize(num_vertices, 0.0f);
+        gauss_curvatures.resize(num_vertices, 0.0f);
+        voronoi_areas.resize(num_vertices, 0.0f);
+        avg_mean_curvature = 0.0f;
+        avg_gauss_curvature = 0.0f;
+    }
+};
+
+// Результат топологического анализа
+struct TopologyAnalysis {
+    int num_vertices;
+    int num_edges;
+    int num_faces;
+    int euler_characteristic;
+    int genus;
+    int num_boundary_loops;
+    int num_connected_components;
+    bool is_manifold;
+    bool is_orientable;
+    bool is_closed;
+    
+    float surface_area;
+    float volume;
+    Vec3 bbox_min;
+    Vec3 bbox_max;
+};
+
+// Типы дефектов
+enum class DefectType {
+    HOLE,
+    SELF_INTERSECTION,
+    NON_MANIFOLD_EDGE,
+    NON_MANIFOLD_VERTEX,
+    DEGENERATE_TRIANGLE,
+    HIGH_CURVATURE,
+    FLIPPED_NORMAL,
+    ISOLATED_VERTEX
+};
+
+// Описание дефекта
+struct Defect {
+    DefectType type;
+    int location;      // Индекс вершины/грани/ребра
+    float severity;    // 0.0 - 1.0
+    std::vector<int> affected_elements;
+    
+    Defect(DefectType t, int loc, float sev = 1.0f) 
+        : type(t), location(loc), severity(sev) {}
+};
+
+#endif // MESH_STRUCTURES_H

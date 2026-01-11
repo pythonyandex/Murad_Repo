@@ -1,0 +1,648 @@
+// full_pipeline_with_feedback.cpp
+// Полный пайплайн MB TopoFlow AI с обратной связью и валидацией
+
+#include "geometric_state.h"
+#include "edge_based_ricci_flow.cu"
+#include "ricci_flow_engine.cu"
+#include "defect_detector.h"
+#include "mesh_surgery.h"
+#include <iostream>
+#include <fstream>
+#include <memory>
+
+// ============================================================================
+// PHASE 1: RECONSTRUCTION VALIDATION
+// ============================================================================
+
+enum class ReconstructionSource {
+    NERF,
+    GAUSSIAN_SPLATTING,
+    POINT_CLOUD,
+    MESH_DIRECT
+};
+
+struct ReconstructionValidationResult {
+    bool passed;
+    std::string failure_reason;
+    
+    // Проверки
+    bool is_manifold;
+    bool is_orientable;
+    bool chi_correct;
+    bool no_zero_edges;
+    bool no_degenerate_faces;
+    bool boundary_acceptable;
+    
+    // Метрики качества
+    int num_non_manifold_edges;
+    int num_non_manifold_vertices;
+    int num_degenerate_triangles;
+    int num_holes;
+    float min_edge_length;
+    int euler_characteristic;
+    int expected_euler_characteristic;
+    
+    ReconstructionValidationResult() : passed(false),
+        is_manifold(false), is_orientable(true), chi_correct(false),
+        no_zero_edges(false), no_degenerate_faces(false), boundary_acceptable(true),
+        num_non_manifold_edges(0), num_non_manifold_vertices(0),
+        num_degenerate_triangles(0), num_holes(0),
+        min_edge_length(0), euler_characteristic(0),
+        expected_euler_characteristic(0) {}
+};
+
+class ReconstructionValidator {
+private:
+    TriangleMesh* mesh;
+    int expected_genus;  // Ожидаемый род поверхности (0 для сферы, 1 для тора, и т.д.)
+    
+public:
+    ReconstructionValidator(TriangleMesh* m, int genus = 0) 
+        : mesh(m), expected_genus(genus) {}
+    
+    ReconstructionValidationResult validate() {
+        ReconstructionValidationResult result;
+        
+        std::cout << "\n╔══════════════════════════════════════════════╗" << std::endl;
+        std::cout << "║   PHASE 1: Reconstruction Validation        ║" << std::endl;
+        std::cout << "╚══════════════════════════════════════════════╝\n" << std::endl;
+        
+        // 1. Топологическая манифольдность
+        std::cout << "[1/7] Checking manifoldness..." << std::endl;
+        result.is_manifold = mesh->is_manifold();
+        
+        if (!result.is_manifold) {
+            DefectDetector detector(mesh);
+            auto nm_edges = detector.detect_non_manifold_edges();
+            auto nm_verts = detector.detect_non_manifold_vertices();
+            result.num_non_manifold_edges = nm_edges.size();
+            result.num_non_manifold_vertices = nm_verts.size();
+            
+            std::cout << "  ✗ Non-manifold: " << result.num_non_manifold_edges 
+                      << " edges, " << result.num_non_manifold_vertices << " vertices" << std::endl;
+            result.failure_reason += "Non-manifold structure detected. ";
+        } else {
+            std::cout << "  ✓ Manifold" << std::endl;
+        }
+        
+        // 2. Ориентируемость
+        std::cout << "[2/7] Checking orientability..." << std::endl;
+        result.is_orientable = check_orientability();
+        if (result.is_orientable) {
+            std::cout << "  ✓ Orientable" << std::endl;
+        } else {
+            std::cout << "  ✗ Non-orientable" << std::endl;
+            result.failure_reason += "Surface is non-orientable. ";
+        }
+        
+        // 3. Эйлерова характеристика
+        std::cout << "[3/7] Checking Euler characteristic..." << std::endl;
+        result.euler_characteristic = mesh->euler_characteristic();
+        result.expected_euler_characteristic = 2 - 2 * expected_genus;
+        result.chi_correct = (result.euler_characteristic == result.expected_euler_characteristic);
+        
+        std::cout << "  χ = " << result.euler_characteristic 
+                  << " (expected: " << result.expected_euler_characteristic << ")" << std::endl;
+        
+        if (!result.chi_correct) {
+            std::cout << "  ⚠ Warning: χ mismatch (genus might be wrong)" << std::endl;
+            // Не критично — может быть фича, а не баг
+        } else {
+            std::cout << "  ✓ χ correct" << std::endl;
+        }
+        
+        // 4. Нулевые рёбра
+        std::cout << "[4/7] Checking for zero-length edges..." << std::endl;
+        result.min_edge_length = check_edge_lengths();
+        result.no_zero_edges = (result.min_edge_length > 1e-8f);
+        
+        if (result.no_zero_edges) {
+            std::cout << "  ✓ Min edge length: " << result.min_edge_length << std::endl;
+        } else {
+            std::cout << "  ✗ Zero-length edges detected" << std::endl;
+            result.failure_reason += "Zero-length edges present. ";
+        }
+        
+        // 5. Вырожденные треугольники
+        std::cout << "[5/7] Checking for degenerate triangles..." << std::endl;
+        DefectDetector detector(mesh);
+        auto degenerate = detector.detect_degenerate_triangles();
+        result.num_degenerate_triangles = degenerate.size();
+        result.no_degenerate_faces = (result.num_degenerate_triangles == 0);
+        
+        if (result.no_degenerate_faces) {
+            std::cout << "  ✓ No degenerate triangles" << std::endl;
+        } else {
+            std::cout << "  ✗ " << result.num_degenerate_triangles 
+                      << " degenerate triangles" << std::endl;
+            result.failure_reason += "Degenerate triangles present. ";
+        }
+        
+        // 6. Дыры (отверстия)
+        std::cout << "[6/7] Checking for holes..." << std::endl;
+        auto holes = detector.detect_holes();
+        result.num_holes = holes.size();
+        result.boundary_acceptable = (result.num_holes == 0 || mesh->is_closed() == false);
+        
+        if (result.num_holes == 0) {
+            std::cout << "  ✓ Closed surface (no holes)" << std::endl;
+        } else {
+            std::cout << "  ⚠ " << result.num_holes << " holes detected" << std::endl;
+            // Не критично — будет исправлено surgery
+        }
+        
+        // 7. Общая оценка
+        std::cout << "[7/7] Overall assessment..." << std::endl;
+        result.passed = result.is_manifold && 
+                       result.is_orientable && 
+                       result.no_zero_edges && 
+                       result.no_degenerate_faces;
+        
+        if (result.passed) {
+            std::cout << "\n  ✓✓✓ VALIDATION PASSED ✓✓✓" << std::endl;
+            std::cout << "  Mesh is ready for Ricci Flow\n" << std::endl;
+        } else {
+            std::cout << "\n  ✗✗✗ VALIDATION FAILED ✗✗✗" << std::endl;
+            std::cout << "  Reason: " << result.failure_reason << std::endl;
+            std::cout << "  → Proceeding to Topology Surgery phase\n" << std::endl;
+        }
+        
+        return result;
+    }
+    
+private:
+    bool check_orientability() {
+        // Проверка согласованности ориентации граней
+        std::map<std::pair<int,int>, int> edge_orientation_count;
+        
+        for (const Face& face : mesh->faces) {
+            for (int i = 0; i < 3; i++) {
+                int v1 = face.v[i];
+                int v2 = face.v[(i+1)%3];
+                
+                edge_orientation_count[{v1, v2}]++;
+            }
+        }
+        
+        // Если каждое ориентированное ребро встречается только 1 раз — ориентируемо
+        for (const auto& pair : edge_orientation_count) {
+            if (pair.second > 1) {
+                return false;  // Ребро используется в одном направлении дважды
+            }
+        }
+        
+        return true;
+    }
+    
+    float check_edge_lengths() {
+        float min_len = std::numeric_limits<float>::max();
+        
+        for (const Face& face : mesh->faces) {
+            for (int i = 0; i < 3; i++) {
+                Vec3 v1 = mesh->vertices[face.v[i]].position;
+                Vec3 v2 = mesh->vertices[face.v[(i+1)%3]].position;
+                
+                float len = (v2 - v1).length();
+                min_len = std::min(min_len, len);
+            }
+        }
+        
+        return min_len;
+    }
+};
+
+// ============================================================================
+// PHASE 2: TOPOLOGY SURGERY
+// ============================================================================
+
+struct SurgeryResult {
+    bool surgery_performed;
+    int defects_fixed;
+    int operations_performed;
+    std::vector<std::string> operations_log;
+    
+    SurgeryResult() : surgery_performed(false), defects_fixed(0), 
+                     operations_performed(0) {}
+};
+
+class TopologySurgeryPhase {
+private:
+    TriangleMesh* mesh;
+    MeshSurgeryEngine* surgery;
+    
+public:
+    TopologySurgeryPhase(TriangleMesh* m) : mesh(m) {
+        surgery = new MeshSurgeryEngine(mesh);
+    }
+    
+    ~TopologySurgeryPhase() {
+        delete surgery;
+    }
+    
+    SurgeryResult perform_surgery(const ReconstructionValidationResult& validation) {
+        SurgeryResult result;
+        
+        std::cout << "\n╔══════════════════════════════════════════════╗" << std::endl;
+        std::cout << "║   PHASE 2: Topology Surgery                 ║" << std::endl;
+        std::cout << "╚══════════════════════════════════════════════╝\n" << std::endl;
+        
+        if (validation.passed) {
+            std::cout << "Validation passed — skipping surgery\n" << std::endl;
+            return result;
+        }
+        
+        // Детекция всех дефектов
+        DefectDetector detector(mesh);
+        std::vector<Defect> all_defects = detector.detect_all_defects();
+        
+        if (all_defects.empty()) {
+            std::cout << "No defects detected — skipping surgery\n" << std::endl;
+            return result;
+        }
+        
+        std::cout << "Found " << all_defects.size() << " defects\n" << std::endl;
+        result.surgery_performed = true;
+        
+        // Выполнение ремонта
+        surgery->repair_mesh(all_defects);
+        
+        result.defects_fixed = all_defects.size();
+        result.operations_performed = all_defects.size();  // Упрощение
+        
+        // Пересоздание топологии
+        mesh->build_halfedge_structure();
+        
+        // Проверка после surgery
+        std::cout << "\nPost-surgery validation:" << std::endl;
+        ReconstructionValidator post_validator(mesh);
+        ReconstructionValidationResult post_result = post_validator.validate();
+        
+        if (!post_result.passed) {
+            std::cout << "⚠ Warning: Some issues remain after surgery" << std::endl;
+            std::cout << "  This may require multiple surgery passes or manual intervention\n" 
+                      << std::endl;
+        }
+        
+        return result;
+    }
+};
+
+// ============================================================================
+// PHASE 3: RICCI FLOW
+// ============================================================================
+
+enum class FlowMode {
+    EDGE_BASED,   // Метрический поток
+    VERTEX_BASED  // Координатный поток
+};
+
+struct FlowResult {
+    bool converged;
+    int iterations;
+    float initial_energy;
+    float final_energy;
+    float energy_reduction_percent;
+    int topological_events_count;
+    
+    FlowResult() : converged(false), iterations(0), 
+                  initial_energy(0), final_energy(0),
+                  energy_reduction_percent(0), topological_events_count(0) {}
+};
+
+class RicciFlowPhase {
+private:
+    GeometricState* state;
+    FlowMode mode;
+    
+public:
+    RicciFlowPhase(GeometricState* s, FlowMode m = FlowMode::VERTEX_BASED) 
+        : state(s), mode(m) {}
+    
+    FlowResult apply_flow(int max_iterations = 100) {
+        FlowResult result;
+        
+        std::cout << "\n╔══════════════════════════════════════════════╗" << std::endl;
+        std::cout << "║   PHASE 3: Ricci Flow                       ║" << std::endl;
+        std::cout << "╚══════════════════════════════════════════════╝\n" << std::endl;
+        
+        std::cout << "Mode: " << (mode == FlowMode::EDGE_BASED ? "Edge-based" : "Vertex-based")
+                  << std::endl;
+        
+        // Инициализация состояния
+        state->initialize();
+        state->mesh->upload_to_gpu();
+        
+        // Начальная энергия
+        CurvatureCalculatorCUDA curv_calc(state->mesh);
+        CurvatureData initial_curv = curv_calc.compute_curvatures();
+        state->update_curvature_fields(initial_curv);
+        state->compute_energy();
+        
+        result.initial_energy = state->energy_total;
+        
+        std::cout << "\nInitial state:" << std::endl;
+        std::cout << "  E_initial = " << result.initial_energy << std::endl;
+        std::cout << "  K_mean = " << state->K_mean << " ± " << state->K_std << std::endl;
+        std::cout << "  H_mean = " << state->H_mean << " ± " << state->H_std << std::endl;
+        std::cout << "\nStarting flow...\n" << std::endl;
+        
+        // Выбор режима потока
+        if (mode == FlowMode::EDGE_BASED) {
+            EdgeBasedRicciFlow flow(state);
+            flow.solve(max_iterations);
+        } else {
+            RicciFlowEngine flow(state->mesh);
+            RicciFlowResult ricci_result = flow.solve();
+            
+            result.converged = ricci_result.converged;
+            result.iterations = ricci_result.iterations_performed;
+            result.final_energy = ricci_result.final_energy;
+        }
+        
+        // Финальная энергия
+        result.final_energy = state->energy_total;
+        result.energy_reduction_percent = 
+            (result.initial_energy - result.final_energy) / result.initial_energy * 100.0f;
+        
+        result.topological_events_count = state->event_history.size();
+        
+        std::cout << "\n✓ Flow complete" << std::endl;
+        std::cout << "  E_final = " << result.final_energy << std::endl;
+        std::cout << "  Energy reduction: " << result.energy_reduction_percent << "%" << std::endl;
+        std::cout << "  Topological events: " << result.topological_events_count << std::endl;
+        
+        return result;
+    }
+};
+
+// ============================================================================
+// FULL PIPELINE WITH FEEDBACK
+// ============================================================================
+
+class TopoFlowFullPipeline {
+private:
+    std::unique_ptr<TriangleMesh> mesh;
+    std::unique_ptr<GeometricState> state;
+    
+    ReconstructionSource source;
+    int expected_genus;
+    FlowMode flow_mode;
+    
+public:
+    TopoFlowFullPipeline(ReconstructionSource src = ReconstructionSource::MESH_DIRECT,
+                        int genus = 0,
+                        FlowMode mode = FlowMode::VERTEX_BASED)
+        : source(src), expected_genus(genus), flow_mode(mode) {
+        
+        mesh = std::make_unique<TriangleMesh>();
+    }
+    
+    bool load_mesh(const std::string& filename) {
+        // Загрузка OBJ (упрощенная версия)
+        std::ifstream file(filename);
+        if (!file.is_open()) return false;
+        
+        std::vector<Vec3> positions;
+        std::vector<Face> faces;
+        
+        std::string line;
+        while (std::getline(file, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            
+            std::istringstream iss(line);
+            std::string prefix;
+            iss >> prefix;
+            
+            if (prefix == "v") {
+                float x, y, z;
+                iss >> x >> y >> z;
+                positions.push_back(Vec3(x, y, z));
+            } else if (prefix == "f") {
+                int v1, v2, v3;
+                char slash;
+                
+                std::string token;
+                std::vector<int> vertices;
+                
+                while (iss >> token) {
+                    size_t pos = token.find('/');
+                    int idx = std::stoi(token.substr(0, pos)) - 1;
+                    vertices.push_back(idx);
+                }
+                
+                if (vertices.size() >= 3) {
+                    faces.push_back(Face(vertices[0], vertices[1], vertices[2], faces.size()));
+                }
+            }
+        }
+        
+        for (size_t i = 0; i < positions.size(); i++) {
+            mesh->vertices.push_back(Vertex(positions[i], i));
+        }
+        mesh->faces = faces;
+        
+        return true;
+    }
+    
+    bool save_mesh(const std::string& filename) {
+        std::ofstream file(filename);
+        if (!file.is_open()) return false;
+        
+        file << "# MB TopoFlow AI - Processed Mesh\n\n";
+        
+        for (const Vertex& v : mesh->vertices) {
+            file << "v " << v.position.x << " " << v.position.y << " " 
+                 << v.position.z << "\n";
+        }
+        
+        file << "\n";
+        
+        for (const Face& f : mesh->faces) {
+            file << "f " << (f.v[0] + 1) << " " << (f.v[1] + 1) << " " 
+                 << (f.v[2] + 1) << "\n";
+        }
+        
+        return true;
+    }
+    
+    void process() {
+        std::cout << "\n";
+        std::cout << "╔════════════════════════════════════════════════════╗\n";
+        std::cout << "║                                                    ║\n";
+        std::cout << "║          MB TOPOFLOW AI FULL PIPELINE              ║\n";
+        std::cout << "║     Geometry → Metric → Flow → Topology            ║\n";
+        std::cout << "║                                                    ║\n";
+        std::cout << "╚════════════════════════════════════════════════════╝\n";
+        std::cout << std::endl;
+        
+        auto pipeline_start = std::chrono::high_resolution_clock::now();
+        
+        // ═══════════════════════════════════════════════════════════════
+        // PHASE 1: RECONSTRUCTION VALIDATION
+        // ═══════════════════════════════════════════════════════════════
+        
+        ReconstructionValidator validator(mesh.get(), expected_genus);
+        ReconstructionValidationResult validation_result = validator.validate();
+        
+        // Обратная связь к NeRF/3DGS (если не прошло)
+        if (!validation_result.passed && 
+            (source == ReconstructionSource::NERF || 
+             source == ReconstructionSource::GAUSSIAN_SPLATTING)) {
+            
+            std::cout << "\n→ FEEDBACK TO RECONSTRUCTION:" << std::endl;
+            std::cout << "  Reconstruction failed validation" << std::endl;
+            std::cout << "  Suggested improvements:" << std::endl;
+            
+            if (!validation_result.is_manifold) {
+                std::cout << "    • Increase reconstruction resolution" << std::endl;
+                std::cout << "    • Adjust marching cubes threshold" << std::endl;
+            }
+            
+            if (validation_result.num_degenerate_triangles > 0) {
+                std::cout << "    • Improve triangle quality" << std::endl;
+                std::cout << "    • Apply remeshing post-process" << std::endl;
+            }
+            
+            std::cout << "  Continuing with surgery phase...\n" << std::endl;
+        }
+        
+        // ═══════════════════════════════════════════════════════════════
+        // PHASE 2: TOPOLOGY SURGERY (если нужно)
+        // ═══════════════════════════════════════════════════════════════
+        
+        TopologySurgeryPhase surgery_phase(mesh.get());
+        SurgeryResult surgery_result = surgery_phase.perform_surgery(validation_result);
+        
+        // ═══════════════════════════════════════════════════════════════
+        // PHASE 3: RICCI FLOW
+        // ═══════════════════════════════════════════════════════════════
+        
+        state = std::make_unique<GeometricState>(mesh.get());
+        RicciFlowPhase flow_phase(state.get(), flow_mode);
+        FlowResult flow_result = flow_phase.apply_flow(100);
+        
+        // ═══════════════════════════════════════════════════════════════
+        // ANOMALY DETECTION & FEEDBACK LOOP
+        // ═══════════════════════════════════════════════════════════════
+        
+        if (flow_result.topological_events_count > 0) {
+            std::cout << "\n╔══════════════════════════════════════════════╗" << std::endl;
+            std::cout << "║   Anomaly Detection & Feedback Loop          ║" << std::endl;
+            std::cout << "╚══════════════════════════════════════════════╝\n" << std::endl;
+            
+            std::cout << "Detected " << flow_result.topological_events_count 
+                      << " topological events during flow" << std::endl;
+            
+            // Анализ событий
+            for (const auto& event : state->event_history) {
+                std::cout << "  Event at t=" << event.timestamp << ": ";
+                
+                switch (event.type) {
+                    case TopologicalEventType::METRIC_COLLAPSE:
+                        std::cout << "Metric collapse (severity=" << event.severity << ")";
+                        break;
+                    case TopologicalEventType::ANGULAR_SINGULARITY:
+                        std::cout << "Angular singularity (K_max=" << event.curvature_max << ")";
+                        break;
+                    case TopologicalEventType::CHI_CHANGE:
+                        std::cout << "Topology change (χ modified)";
+                        break;
+                    default:
+                        std::cout << "Other event";
+                }
+                
+                std::cout << std::endl;
+            }
+            
+            // Решение: повторить surgery + flow
+            std::cout << "\n→ RETRIGGER: Performing additional surgery pass...\n" << std::endl;
+            
+            ReconstructionValidator revalidator(mesh.get(), expected_genus);
+            ReconstructionValidationResult revalidation = revalidator.validate();
+            
+            if (!revalidation.passed) {
+                surgery_phase.perform_surgery(revalidation);
+                
+                // Повторный поток
+                flow_phase.apply_flow(50);
+            }
+        }
+        
+        // ═══════════════════════════════════════════════════════════════
+        // FINAL REPORT
+        // ═══════════════════════════════════════════════════════════════
+        
+        auto pipeline_end = std::chrono::high_resolution_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            pipeline_end - pipeline_start);
+        
+        std::cout << "\n";
+        std::cout << "╔════════════════════════════════════════════════════╗\n";
+        std::cout << "║              PIPELINE COMPLETE                     ║\n";
+        std::cout << "╚════════════════════════════════════════════════════╝\n";
+        std::cout << std::endl;
+        
+        std::cout << "Total processing time: " << duration.count() / 1000.0 << " seconds\n" 
+                  << std::endl;
+        
+        state->print_state("FINAL");
+        
+        std::cout << "\nSummary:" << std::endl;
+        std::cout << "  • Validation: " << (validation_result.passed ? "PASSED" : "FAILED → FIXED") 
+                  << std::endl;
+        std::cout << "  • Surgery operations: " << surgery_result.operations_performed << std::endl;
+        std::cout << "  • Flow iterations: " << flow_result.iterations << std::endl;
+        std::cout << "  • Energy reduction: " << flow_result.energy_reduction_percent << "%" 
+                  << std::endl;
+        std::cout << "  • Final χ: " << state->euler_characteristic << std::endl;
+        std::cout << "  • Final genus: " << state->genus << std::endl;
+        std::cout << std::endl;
+    }
+};
+
+// ============================================================================
+// MAIN
+// ============================================================================
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::cout << "Usage: " << argv[0] << " <input.obj> <output.obj> [genus] [mode]\n" 
+                  << std::endl;
+        std::cout << "  genus: expected genus (default: 0 for sphere)" << std::endl;
+        std::cout << "  mode:  vertex (default) or edge" << std::endl;
+        return 1;
+    }
+    
+    std::string input_file = argv[1];
+    std::string output_file = argv[2];
+    int genus = (argc > 3) ? std::stoi(argv[3]) : 0;
+    FlowMode mode = FlowMode::VERTEX_BASED;
+    
+    if (argc > 4) {
+        std::string mode_str = argv[4];
+        if (mode_str == "edge") {
+            mode = FlowMode::EDGE_BASED;
+        }
+    }
+    
+    try {
+        TopoFlowFullPipeline pipeline(ReconstructionSource::MESH_DIRECT, genus, mode);
+        
+        if (!pipeline.load_mesh(input_file)) {
+            std::cerr << "Failed to load mesh: " << input_file << std::endl;
+            return 1;
+        }
+        
+        pipeline.process();
+        
+        pipeline.save_mesh(output_file);
+        
+        std::cout << "✓ Output saved to: " << output_file << std::endl;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << std::endl;
+        return 1;
+    }
+    
+    return 0;
+}

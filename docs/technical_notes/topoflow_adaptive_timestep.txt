@@ -1,0 +1,396 @@
+// adaptive_timestep_controller.h
+// Адаптивное управление шагом времени для численной стабильности Ricci Flow
+
+#ifndef ADAPTIVE_TIMESTEP_CONTROLLER_H
+#define ADAPTIVE_TIMESTEP_CONTROLLER_H
+
+#include <cmath>
+#include <algorithm>
+#include <vector>
+#include <deque>
+
+// ============================================================================
+// СТРАТЕГИИ АДАПТИВНОГО УПРАВЛЕНИЯ ШАГОМ
+// ============================================================================
+
+enum class TimestepStrategy {
+    ENERGY_BASED,           // Основано на изменении энергии
+    CURVATURE_BASED,        // Основано на максимальной кривизне
+    PID_CONTROLLER,         // PID-регулятор для стабилизации
+    HYBRID                  // Комбинированный подход
+};
+
+// ============================================================================
+// ПАРАМЕТРЫ КОНТРОЛЛЕРА
+// ============================================================================
+
+struct AdaptiveTimestepParams {
+    // Границы шага времени
+    float dt_min = 1e-6f;          // Минимальный допустимый шаг
+    float dt_max = 0.5f;           // Максимальный допустимый шаг
+    float dt_initial = 0.01f;      // Начальный шаг
+    
+    // Параметры энергетического контроля
+    float energy_tolerance = 0.05f;     // Допустимое относительное изменение E
+    float energy_increase_factor = 1.2f; // Множитель при хорошей сходимости
+    float energy_decrease_factor = 0.5f; // Множитель при росте энергии
+    
+    // Параметры контроля кривизны
+    float curvature_safety_factor = 0.1f; // CFL-подобное условие
+    float max_curvature_threshold = 10.0f; // Порог экстремальной кривизны
+    
+    // PID-контроллер параметры
+    float pid_kp = 0.075f;         // Пропорциональный коэффициент
+    float pid_ki = 0.175f;         // Интегральный коэффициент
+    float pid_kd = 0.01f;          // Дифференциальный коэффициент
+    float pid_target_error = 1e-3f; // Целевая погрешность энергии
+    
+    // Окно истории для фильтрации
+    int history_window = 5;
+    
+    TimestepStrategy strategy = TimestepStrategy::HYBRID;
+};
+
+// ============================================================================
+// АДАПТИВНЫЙ КОНТРОЛЛЕР ШАГА
+// ============================================================================
+
+class AdaptiveTimestepController {
+private:
+    AdaptiveTimestepParams params;
+    
+    // История для принятия решений
+    std::deque<float> energy_history;
+    std::deque<float> curvature_history;
+    std::deque<float> timestep_history;
+    
+    // Состояние PID-контроллера
+    float pid_integral = 0.0f;
+    float pid_previous_error = 0.0f;
+    
+    // Статистика
+    int total_steps = 0;
+    int rejected_steps = 0;
+    int energy_violations = 0;
+    int curvature_violations = 0;
+    
+public:
+    AdaptiveTimestepController(const AdaptiveTimestepParams& p = AdaptiveTimestepParams())
+        : params(p) {}
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Главный метод: вычисление следующего шага
+    // ────────────────────────────────────────────────────────────────────
+    float compute_next_timestep(
+        float current_dt,
+        float current_energy,
+        float previous_energy,
+        float max_curvature,
+        bool step_accepted
+    ) {
+        total_steps++;
+        
+        if (!step_accepted) {
+            rejected_steps++;
+            // При отклонении шага — агрессивное уменьшение
+            return std::max(current_dt * 0.25f, params.dt_min);
+        }
+        
+        // Обновление истории
+        update_history(current_energy, max_curvature, current_dt);
+        
+        float new_dt = current_dt;
+        
+        switch (params.strategy) {
+            case TimestepStrategy::ENERGY_BASED:
+                new_dt = compute_energy_based_timestep(current_energy, previous_energy, current_dt);
+                break;
+                
+            case TimestepStrategy::CURVATURE_BASED:
+                new_dt = compute_curvature_based_timestep(max_curvature);
+                break;
+                
+            case TimestepStrategy::PID_CONTROLLER:
+                new_dt = compute_pid_timestep(current_energy, previous_energy, current_dt);
+                break;
+                
+            case TimestepStrategy::HYBRID:
+                new_dt = compute_hybrid_timestep(current_energy, previous_energy, 
+                                                max_curvature, current_dt);
+                break;
+        }
+        
+        // Ограничение в допустимых пределах
+        new_dt = clamp_timestep(new_dt);
+        
+        // Плавное изменение (не более 2x за шаг)
+        new_dt = smooth_timestep_change(current_dt, new_dt);
+        
+        return new_dt;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Проверка допустимости шага (перед применением)
+    // ────────────────────────────────────────────────────────────────────
+    bool is_step_acceptable(
+        float current_energy,
+        float previous_energy,
+        float max_curvature
+    ) {
+        // 1. Энергия не должна расти слишком сильно
+        float energy_change = current_energy - previous_energy;
+        float relative_change = std::abs(energy_change) / (previous_energy + 1e-10f);
+        
+        if (energy_change > 0 && relative_change > params.energy_tolerance) {
+            energy_violations++;
+            return false;  // Энергия растёт недопустимо
+        }
+        
+        // 2. Кривизна не должна взрываться
+        if (max_curvature > params.max_curvature_threshold) {
+            curvature_violations++;
+            return false;  // Экстремальная кривизна
+        }
+        
+        // 3. Проверка NaN/Inf
+        if (std::isnan(current_energy) || std::isinf(current_energy) ||
+            std::isnan(max_curvature) || std::isinf(max_curvature)) {
+            return false;
+        }
+        
+        return true;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Сброс контроллера (при топологических операциях)
+    // ────────────────────────────────────────────────────────────────────
+    void reset() {
+        energy_history.clear();
+        curvature_history.clear();
+        timestep_history.clear();
+        pid_integral = 0.0f;
+        pid_previous_error = 0.0f;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Статистика
+    // ────────────────────────────────────────────────────────────────────
+    void print_statistics() const {
+        float rejection_rate = (float)rejected_steps / total_steps * 100.0f;
+        
+        std::cout << "\n[Adaptive Timestep Controller Statistics]" << std::endl;
+        std::cout << "  Total steps:           " << total_steps << std::endl;
+        std::cout << "  Rejected steps:        " << rejected_steps 
+                  << " (" << rejection_rate << "%)" << std::endl;
+        std::cout << "  Energy violations:     " << energy_violations << std::endl;
+        std::cout << "  Curvature violations:  " << curvature_violations << std::endl;
+        
+        if (!timestep_history.empty()) {
+            float avg_dt = 0.0f;
+            for (float dt : timestep_history) avg_dt += dt;
+            avg_dt /= timestep_history.size();
+            
+            float min_dt = *std::min_element(timestep_history.begin(), timestep_history.end());
+            float max_dt = *std::max_element(timestep_history.begin(), timestep_history.end());
+            
+            std::cout << "  Timestep: avg=" << avg_dt 
+                      << ", min=" << min_dt 
+                      << ", max=" << max_dt << std::endl;
+        }
+    }
+    
+private:
+    // ────────────────────────────────────────────────────────────────────
+    // Обновление истории
+    // ────────────────────────────────────────────────────────────────────
+    void update_history(float energy, float curvature, float dt) {
+        energy_history.push_back(energy);
+        curvature_history.push_back(curvature);
+        timestep_history.push_back(dt);
+        
+        // Ограничение размера истории
+        while (energy_history.size() > (size_t)params.history_window) {
+            energy_history.pop_front();
+            curvature_history.pop_front();
+            timestep_history.pop_front();
+        }
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // 1. Energy-based timestep
+    // ────────────────────────────────────────────────────────────────────
+    float compute_energy_based_timestep(
+        float current_energy,
+        float previous_energy,
+        float current_dt
+    ) {
+        float energy_change = current_energy - previous_energy;
+        float relative_change = std::abs(energy_change) / (previous_energy + 1e-10f);
+        
+        if (energy_change < 0) {
+            // Энергия уменьшается — хорошо, можно увеличить шаг
+            if (relative_change < params.energy_tolerance * 0.5f) {
+                return current_dt * params.energy_increase_factor;
+            }
+            return current_dt;
+        } else {
+            // Энергия растёт — уменьшить шаг
+            return current_dt * params.energy_decrease_factor;
+        }
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // 2. Curvature-based timestep (CFL-like condition)
+    // ────────────────────────────────────────────────────────────────────
+    float compute_curvature_based_timestep(float max_curvature) {
+        // Условие стабильности: dt ∝ 1 / max|κ|
+        // Для Ricci Flow: dt ~ C / max|H|
+        
+        if (max_curvature < 1e-8f) {
+            return params.dt_max;  // Почти плоская геометрия
+        }
+        
+        float safe_dt = params.curvature_safety_factor / max_curvature;
+        return safe_dt;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // 3. PID-контроллер
+    // ────────────────────────────────────────────────────────────────────
+    float compute_pid_timestep(
+        float current_energy,
+        float previous_energy,
+        float current_dt
+    ) {
+        // Ошибка = отклонение от целевого изменения энергии
+        float energy_change = previous_energy - current_energy;  // Хотим уменьшения
+        float target_change = params.pid_target_error * previous_energy;
+        
+        float error = target_change - energy_change;
+        
+        // P-компонента
+        float p_term = params.pid_kp * error;
+        
+        // I-компонента
+        pid_integral += error;
+        // Anti-windup: ограничение интегральной компоненты
+        pid_integral = std::max(-10.0f, std::min(10.0f, pid_integral));
+        float i_term = params.pid_ki * pid_integral;
+        
+        // D-компонента
+        float d_term = params.pid_kd * (error - pid_previous_error);
+        pid_previous_error = error;
+        
+        // Управляющий сигнал (изменение dt)
+        float control_signal = p_term + i_term + d_term;
+        
+        // Применение контроля
+        float new_dt = current_dt * (1.0f + control_signal);
+        
+        return new_dt;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // 4. Hybrid strategy (комбинированный)
+    // ────────────────────────────────────────────────────────────────────
+    float compute_hybrid_timestep(
+        float current_energy,
+        float previous_energy,
+        float max_curvature,
+        float current_dt
+    ) {
+        // Комбинация энергетического и кривизного контроля
+        
+        float dt_energy = compute_energy_based_timestep(
+            current_energy, previous_energy, current_dt);
+        
+        float dt_curvature = compute_curvature_based_timestep(max_curvature);
+        
+        // Берём наиболее консервативный (меньший) шаг
+        float new_dt = std::min(dt_energy, dt_curvature);
+        
+        // Применение PID для сглаживания
+        float dt_pid = compute_pid_timestep(current_energy, previous_energy, current_dt);
+        
+        // Weighted average
+        new_dt = 0.7f * new_dt + 0.3f * dt_pid;
+        
+        return new_dt;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Ограничение шага
+    // ────────────────────────────────────────────────────────────────────
+    float clamp_timestep(float dt) const {
+        return std::max(params.dt_min, std::min(dt, params.dt_max));
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Сглаживание изменения шага
+    // ────────────────────────────────────────────────────────────────────
+    float smooth_timestep_change(float current_dt, float proposed_dt) const {
+        // Не допускаем изменение более чем в 2 раза за один шаг
+        float max_increase = current_dt * 2.0f;
+        float max_decrease = current_dt * 0.5f;
+        
+        if (proposed_dt > max_increase) {
+            return max_increase;
+        } else if (proposed_dt < max_decrease) {
+            return max_decrease;
+        }
+        
+        return proposed_dt;
+    }
+};
+
+// ============================================================================
+// ИНТЕГРАЦИЯ С RICCI FLOW ENGINE
+// ============================================================================
+
+// Пример использования в главном цикле потока:
+/*
+AdaptiveTimestepController timestep_controller;
+float dt = params.initial_dt;
+float previous_energy = compute_energy(state);
+
+for (int iter = 0; iter < max_iterations; iter++) {
+    // Сохранение текущего состояния (для отката)
+    GeometricState state_backup = state;
+    
+    // Применение шага потока
+    apply_ricci_flow_step(state, dt);
+    
+    // Вычисление новой энергии и кривизн
+    float current_energy = compute_energy(state);
+    float max_curvature = compute_max_curvature(state);
+    
+    // Проверка допустимости шага
+    bool step_ok = timestep_controller.is_step_acceptable(
+        current_energy, previous_energy, max_curvature);
+    
+    if (!step_ok) {
+        // Откат состояния
+        state = state_backup;
+        
+        // Уменьшение шага
+        dt = timestep_controller.compute_next_timestep(
+            dt, current_energy, previous_energy, max_curvature, false);
+        
+        iter--;  // Повторить итерацию
+        continue;
+    }
+    
+    // Шаг принят — вычисление следующего dt
+    dt = timestep_controller.compute_next_timestep(
+        dt, current_energy, previous_energy, max_curvature, true);
+    
+    previous_energy = current_energy;
+    
+    // Проверка сходимости
+    if (converged(state)) break;
+}
+
+timestep_controller.print_statistics();
+*/
+
+#endif // ADAPTIVE_TIMESTEP_CONTROLLER_H

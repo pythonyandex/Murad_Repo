@@ -1,0 +1,623 @@
+// robust_mesh_surgery.h
+// ДЕТАЛЬНАЯ РЕАЛИЗАЦИЯ: Надёжная топологическая хирургия с геометрическими предикатами
+
+#ifndef ROBUST_MESH_SURGERY_H
+#define ROBUST_MESH_SURGERY_H
+
+#include "robust_halfedge_mesh.h"
+#include "defect_detector.h"
+#include <vector>
+#include <set>
+#include <cmath>
+#include <limits>
+
+// ============================================================================
+// ГЕОМЕТРИЧЕСКИЕ ПРЕДИКАТЫ
+// ============================================================================
+
+class GeometricPredicates {
+public:
+    // ────────────────────────────────────────────────────────────────────
+    // Проверка инверсии нормали после edge collapse
+    // ────────────────────────────────────────────────────────────────────
+    static bool would_invert_normals(
+        HEVertex* v_remove,  // Вершина, которую удаляем
+        HEVertex* v_keep,    // Вершина, которую оставляем
+        const Vec3& new_position  // Новая позиция v_keep после collapse
+    ) {
+        // Получаем все грани, инцидентные v_keep (но не содержащие v_remove)
+        auto faces = v_keep->get_faces();
+        
+        for (HEFace* face : faces) {
+            auto vertices = face->get_vertices();
+            
+            // Пропускаем грани, содержащие v_remove (они будут удалены)
+            bool contains_v_remove = false;
+            for (HEVertex* v : vertices) {
+                if (v == v_remove) {
+                    contains_v_remove = true;
+                    break;
+                }
+            }
+            
+            if (contains_v_remove) continue;
+            
+            // Вычисляем нормаль грани ДО операции
+            Vec3 old_normal = compute_face_normal(face);
+            
+            // Вычисляем нормаль грани ПОСЛЕ операции
+            Vec3 new_normal = compute_face_normal_if_moved(face, v_keep, new_position);
+            
+            // Проверка: нормали должны смотреть в одну сторону
+            float dot = old_normal.dot(new_normal);
+            
+            if (dot < 0.5f) {  // Угол > 60 градусов → инверсия
+                return true;  // ИНВЕРСИЯ ОБНАРУЖЕНА
+            }
+        }
+        
+        return false;  // Нормали не инвертируются
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Проверка уменьшения объёма после операции
+    // ────────────────────────────────────────────────────────────────────
+    static bool would_reduce_volume(
+        HEVertex* v_remove,
+        HEVertex* v_keep,
+        const Vec3& new_position,
+        float min_volume_ratio = 0.95f  // Допустимое уменьшение: 5%
+    ) {
+        // Вычисляем объём до операции (signed volume от origin)
+        float volume_before = compute_local_volume(v_keep);
+        
+        // Временно меняем позицию для вычисления нового объёма
+        Vec3 original_pos = v_keep->position;
+        v_keep->position = new_position;
+        
+        float volume_after = compute_local_volume(v_keep);
+        
+        // Восстанавливаем позицию
+        v_keep->position = original_pos;
+        
+        // Проверка
+        if (volume_before > 1e-10f) {  // Избегаем деления на ноль
+            float ratio = volume_after / volume_before;
+            
+            if (ratio < min_volume_ratio) {
+                return true;  // ОБЪЁМ СЛИШКОМ УМЕНЬШАЕТСЯ
+            }
+        }
+        
+        return false;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Проверка самопересечения в локальной области
+    // ────────────────────────────────────────────────────────────────────
+    static bool would_cause_self_intersection(
+        HEVertex* v_remove,
+        HEVertex* v_keep,
+        const Vec3& new_position
+    ) {
+        // Получаем все грани в 2-кольце вокруг v_keep
+        std::set<HEFace*> neighborhood = get_face_neighborhood(v_keep, 2);
+        
+        // Получаем грани, которые будут модифицированы
+        auto modified_faces = v_keep->get_faces();
+        
+        // Временно обновляем позицию
+        Vec3 original_pos = v_keep->position;
+        v_keep->position = new_position;
+        
+        // Проверка каждой модифицированной грани на пересечение с окрестностью
+        for (HEFace* modified_face : modified_faces) {
+            // Пропускаем грани, содержащие v_remove (они удаляются)
+            auto verts = modified_face->get_vertices();
+            bool contains_v_remove = false;
+            for (HEVertex* v : verts) {
+                if (v == v_remove) {
+                    contains_v_remove = true;
+                    break;
+                }
+            }
+            
+            if (contains_v_remove) continue;
+            
+            // Проверка на пересечение с каждой гранью окрестности
+            for (HEFace* neighbor_face : neighborhood) {
+                if (neighbor_face == modified_face) continue;
+                
+                // Проверка, что грани не соседние
+                if (are_adjacent_faces(modified_face, neighbor_face)) continue;
+                
+                // Проверка triangle-triangle intersection
+                if (triangles_intersect(modified_face, neighbor_face)) {
+                    v_keep->position = original_pos;
+                    return true;  // САМОПЕРЕСЕЧЕНИЕ ОБНАРУЖЕНО
+                }
+            }
+        }
+        
+        // Восстанавливаем позицию
+        v_keep->position = original_pos;
+        
+        return false;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Проверка quality metric (aspect ratio) граней
+    // ────────────────────────────────────────────────────────────────────
+    static bool would_create_bad_triangles(
+        HEVertex* v_remove,
+        HEVertex* v_keep,
+        const Vec3& new_position,
+        float min_quality = 0.3f  // Минимальное допустимое качество
+    ) {
+        auto faces = v_keep->get_faces();
+        
+        Vec3 original_pos = v_keep->position;
+        v_keep->position = new_position;
+        
+        for (HEFace* face : faces) {
+            auto verts = face->get_vertices();
+            
+            // Пропускаем грани с v_remove
+            bool contains_v_remove = false;
+            for (HEVertex* v : verts) {
+                if (v == v_remove) {
+                    contains_v_remove = true;
+                    break;
+                }
+            }
+            
+            if (contains_v_remove) continue;
+            
+            // Вычисление качества треугольника
+            float quality = compute_triangle_quality(verts[0], verts[1], verts[2]);
+            
+            if (quality < min_quality) {
+                v_keep->position = original_pos;
+                return true;  // ПЛОХОЙ ТРЕУГОЛЬНИК
+            }
+        }
+        
+        v_keep->position = original_pos;
+        return false;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Проверка edge length constraints
+    // ────────────────────────────────────────────────────────────────────
+    static bool would_violate_edge_length_constraints(
+        HEVertex* v_keep,
+        const Vec3& new_position,
+        float min_length = 1e-5f,
+        float max_length = 1e5f
+    ) {
+        auto neighbors = v_keep->get_neighbors();
+        
+        for (HEVertex* neighbor : neighbors) {
+            float new_length = (neighbor->position - new_position).length();
+            
+            if (new_length < min_length || new_length > max_length) {
+                return true;  // НАРУШЕНИЕ ОГРАНИЧЕНИЙ НА ДЛИНУ
+            }
+        }
+        
+        return false;
+    }
+    
+private:
+    // ────────────────────────────────────────────────────────────────────
+    // Вспомогательные методы
+    // ────────────────────────────────────────────────────────────────────
+    
+    static Vec3 compute_face_normal(HEFace* face) {
+        auto verts = face->get_vertices();
+        if (verts.size() != 3) return Vec3(0, 0, 1);
+        
+        Vec3 v0 = verts[0]->position;
+        Vec3 v1 = verts[1]->position;
+        Vec3 v2 = verts[2]->position;
+        
+        Vec3 edge1 = v1 - v0;
+        Vec3 edge2 = v2 - v0;
+        
+        return edge1.cross(edge2).normalized();
+    }
+    
+    static Vec3 compute_face_normal_if_moved(HEFace* face, HEVertex* vertex, const Vec3& new_pos) {
+        auto verts = face->get_vertices();
+        if (verts.size() != 3) return Vec3(0, 0, 1);
+        
+        Vec3 positions[3];
+        for (int i = 0; i < 3; i++) {
+            positions[i] = (verts[i] == vertex) ? new_pos : verts[i]->position;
+        }
+        
+        Vec3 edge1 = positions[1] - positions[0];
+        Vec3 edge2 = positions[2] - positions[0];
+        
+        return edge1.cross(edge2).normalized();
+    }
+    
+    static float compute_local_volume(HEVertex* vertex) {
+        // Signed volume относительно origin
+        auto faces = vertex->get_faces();
+        float total_volume = 0.0f;
+        
+        for (HEFace* face : faces) {
+            auto verts = face->get_vertices();
+            if (verts.size() != 3) continue;
+            
+            Vec3 v0 = verts[0]->position;
+            Vec3 v1 = verts[1]->position;
+            Vec3 v2 = verts[2]->position;
+            
+            // Signed volume tetrahedron (origin, v0, v1, v2)
+            total_volume += v0.dot(v1.cross(v2)) / 6.0f;
+        }
+        
+        return std::abs(total_volume);
+    }
+    
+    static std::set<HEFace*> get_face_neighborhood(HEVertex* vertex, int ring_size) {
+        std::set<HEFace*> neighborhood;
+        std::set<HEVertex*> visited_vertices;
+        std::set<HEVertex*> current_ring;
+        
+        current_ring.insert(vertex);
+        visited_vertices.insert(vertex);
+        
+        for (int ring = 0; ring < ring_size; ring++) {
+            std::set<HEVertex*> next_ring;
+            
+            for (HEVertex* v : current_ring) {
+                auto faces = v->get_faces();
+                neighborhood.insert(faces.begin(), faces.end());
+                
+                auto neighbors = v->get_neighbors();
+                for (HEVertex* n : neighbors) {
+                    if (!visited_vertices.count(n)) {
+                        next_ring.insert(n);
+                        visited_vertices.insert(n);
+                    }
+                }
+            }
+            
+            current_ring = next_ring;
+        }
+        
+        return neighborhood;
+    }
+    
+    static bool are_adjacent_faces(HEFace* f1, HEFace* f2) {
+        auto v1 = f1->get_vertices();
+        auto v2 = f2->get_vertices();
+        
+        int shared_vertices = 0;
+        for (HEVertex* va : v1) {
+            for (HEVertex* vb : v2) {
+                if (va == vb) shared_vertices++;
+            }
+        }
+        
+        return shared_vertices >= 2;  // Разделяют ребро
+    }
+    
+    static bool triangles_intersect(HEFace* f1, HEFace* f2) {
+        // Moller-Trumbore triangle-triangle intersection test
+        auto v1 = f1->get_vertices();
+        auto v2 = f2->get_vertices();
+        
+        if (v1.size() != 3 || v2.size() != 3) return false;
+        
+        Vec3 t1[3] = {v1[0]->position, v1[1]->position, v1[2]->position};
+        Vec3 t2[3] = {v2[0]->position, v2[1]->position, v2[2]->position};
+        
+        return moller_trumbore_intersection(t1, t2);
+    }
+    
+    static bool moller_trumbore_intersection(Vec3 t1[3], Vec3 t2[3]) {
+        // Упрощённая проверка: AABB пересечение + planar separation
+        
+        // 1. AABB test
+        Vec3 min1 = t1[0], max1 = t1[0];
+        Vec3 min2 = t2[0], max2 = t2[0];
+        
+        for (int i = 1; i < 3; i++) {
+            min1.x = std::min(min1.x, t1[i].x);
+            min1.y = std::min(min1.y, t1[i].y);
+            min1.z = std::min(min1.z, t1[i].z);
+            max1.x = std::max(max1.x, t1[i].x);
+            max1.y = std::max(max1.y, t1[i].y);
+            max1.z = std::max(max1.z, t1[i].z);
+            
+            min2.x = std::min(min2.x, t2[i].x);
+            min2.y = std::min(min2.y, t2[i].y);
+            min2.z = std::min(min2.z, t2[i].z);
+            max2.x = std::max(max2.x, t2[i].x);
+            max2.y = std::max(max2.y, t2[i].y);
+            max2.z = std::max(max2.z, t2[i].z);
+        }
+        
+        bool aabb_overlap = !(max1.x < min2.x || min1.x > max2.x ||
+                             max1.y < min2.y || min1.y > max2.y ||
+                             max1.z < min2.z || min1.z > max2.z);
+        
+        if (!aabb_overlap) return false;
+        
+        // 2. Planar separation test
+        Vec3 n1 = (t1[1] - t1[0]).cross(t1[2] - t1[0]).normalized();
+        Vec3 n2 = (t2[1] - t2[0]).cross(t2[2] - t2[0]).normalized();
+        
+        // Проверка: все вершины t2 по одну сторону от плоскости t1?
+        float d1 = n1.dot(t1[0]);
+        
+        float dist20 = n1.dot(t2[0]) - d1;
+        float dist21 = n1.dot(t2[1]) - d1;
+        float dist22 = n1.dot(t2[2]) - d1;
+        
+        if ((dist20 > 0 && dist21 > 0 && dist22 > 0) ||
+            (dist20 < 0 && dist21 < 0 && dist22 < 0)) {
+            return false;  // Разделены плоскостью
+        }
+        
+        // Аналогично для t1 относительно плоскости t2
+        float d2 = n2.dot(t2[0]);
+        
+        float dist10 = n2.dot(t1[0]) - d2;
+        float dist11 = n2.dot(t1[1]) - d2;
+        float dist12 = n2.dot(t1[2]) - d2;
+        
+        if ((dist10 > 0 && dist11 > 0 && dist12 > 0) ||
+            (dist10 < 0 && dist11 < 0 && dist12 < 0)) {
+            return false;
+        }
+        
+        // Если дошли сюда — возможно пересечение
+        // (Полная реализация требует edge-edge тестов)
+        return true;
+    }
+    
+    static float compute_triangle_quality(HEVertex* v0, HEVertex* v1, HEVertex* v2) {
+        Vec3 p0 = v0->position;
+        Vec3 p1 = v1->position;
+        Vec3 p2 = v2->position;
+        
+        // Aspect ratio quality metric
+        Vec3 e0 = p1 - p0;
+        Vec3 e1 = p2 - p1;
+        Vec3 e2 = p0 - p2;
+        
+        float l0 = e0.length();
+        float l1 = e1.length();
+        float l2 = e2.length();
+        
+        float area = e0.cross(e1).length() * 0.5f;
+        float perimeter = l0 + l1 + l2;
+        
+        // Quality = 4 * sqrt(3) * area / perimeter^2
+        // Значения: [0, 1], где 1 = равносторонний треугольник
+        float quality = 4.0f * std::sqrt(3.0f) * area / (perimeter * perimeter);
+        
+        return quality;
+    }
+};
+
+// ============================================================================
+// КЛАСС: Надёжный Mesh Surgery Engine
+// ============================================================================
+
+class RobustMeshSurgeryEngine {
+private:
+    HalfEdgeMesh* mesh;
+    DefectDetector* detector;
+    
+    // Статистика операций
+    struct Statistics {
+        int attempted_collapses = 0;
+        int successful_collapses = 0;
+        int rejected_by_normal_check = 0;
+        int rejected_by_volume_check = 0;
+        int rejected_by_intersection_check = 0;
+        int rejected_by_quality_check = 0;
+        int rejected_by_link_condition = 0;
+        
+        void print() const {
+            std::cout << "\n[Surgery Statistics]" << std::endl;
+            std::cout << "  Attempted collapses: " << attempted_collapses << std::endl;
+            std::cout << "  Successful: " << successful_collapses << std::endl;
+            std::cout << "  Rejected by:" << std::endl;
+            std::cout << "    - Normal inversion: " << rejected_by_normal_check << std::endl;
+            std::cout << "    - Volume reduction: " << rejected_by_volume_check << std::endl;
+            std::cout << "    - Self-intersection: " << rejected_by_intersection_check << std::endl;
+            std::cout << "    - Triangle quality: " << rejected_by_quality_check << std::endl;
+            std::cout << "    - Link condition: " << rejected_by_link_condition << std::endl;
+            
+            float success_rate = attempted_collapses > 0 ?
+                (float)successful_collapses / attempted_collapses * 100.0f : 0.0f;
+            std::cout << "  Success rate: " << success_rate << "%\n" << std::endl;
+        }
+    } stats;
+    
+public:
+    RobustMeshSurgeryEngine(HalfEdgeMesh* m) : mesh(m) {
+        detector = new DefectDetector(m);
+    }
+    
+    ~RobustMeshSurgeryEngine() {
+        delete detector;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // ГЛАВНЫЙ МЕТОД: Надёжный Edge Collapse
+    // ────────────────────────────────────────────────────────────────────
+    bool safe_collapse_edge(HEHalfEdge* edge) {
+        stats.attempted_collapses++;
+        
+        if (!edge || !edge->twin) {
+            return false;  // Граничное ребро
+        }
+        
+        HEVertex* v_from = edge->from_vertex();
+        HEVertex* v_to = edge->to_vertex();
+        
+        if (!v_from || !v_to) return false;
+        
+        // Новая позиция: взвешенное среднее на основе валентностей
+        float weight = (float)v_from->valence() / (v_from->valence() + v_to->valence());
+        Vec3 new_position = v_from->position * (1.0f - weight) + v_to->position * weight;
+        
+        // ═══════════════════════════════════════════════════════════════
+        // КРИТЕРИИ БЕЗОПАСНОСТИ (выполняются ВСЕ)
+        // ═══════════════════════════════════════════════════════════════
+        
+        // 1. Link Condition (топологическая манифольдность)
+        if (!check_link_condition(v_from, v_to)) {
+            stats.rejected_by_link_condition++;
+            return false;
+        }
+        
+        // 2. Проверка инверсии нормалей
+        if (GeometricPredicates::would_invert_normals(v_from, v_to, new_position)) {
+            stats.rejected_by_normal_check++;
+            return false;
+        }
+        
+        // 3. Проверка уменьшения объёма
+        if (GeometricPredicates::would_reduce_volume(v_from, v_to, new_position, 0.95f)) {
+            stats.rejected_by_volume_check++;
+            return false;
+        }
+        
+        // 4. Проверка самопересечения
+        if (GeometricPredicates::would_cause_self_intersection(v_from, v_to, new_position)) {
+            stats.rejected_by_intersection_check++;
+            return false;
+        }
+        
+        // 5. Проверка качества треугольников
+        if (GeometricPredicates::would_create_bad_triangles(v_from, v_to, new_position, 0.2f)) {
+            stats.rejected_by_quality_check++;
+            return false;
+        }
+        
+        // 6. Проверка ограничений на длину рёбер
+        if (GeometricPredicates::would_violate_edge_length_constraints(v_to, new_position)) {
+            return false;
+        }
+        
+        // ═══════════════════════════════════════════════════════════════
+        // ВСЕ ПРОВЕРКИ ПРОЙДЕНЫ → ВЫПОЛНЕНИЕ ОПЕРАЦИИ
+        // ═══════════════════════════════════════════════════════════════
+        
+        bool success = perform_edge_collapse(edge, new_position);
+        
+        if (success) {
+            stats.successful_collapses++;
+            
+            // КРИТИЧНО: Повторная валидация после операции
+            if (!validate_after_surgery(v_to)) {
+                std::cerr << "ERROR: Validation failed after edge collapse!" << std::endl;
+                // В идеале: откатить операцию
+                return false;
+            }
+        }
+        
+        return success;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Повторная валидация после операции
+    // ────────────────────────────────────────────────────────────────────
+    bool validate_after_surgery(HEVertex* modified_vertex) {
+        // 1. Проверка локальной манифольдности
+        if (!mesh->is_vertex_manifold(modified_vertex)) {
+            std::cerr << "  ✗ Non-manifold vertex after surgery" << std::endl;
+            return false;
+        }
+        
+        // 2. Проверка граней вокруг вершины
+        auto faces = modified_vertex->get_faces();
+        
+        for (HEFace* face : faces) {
+            // Проверка валидности треугольника
+            if (!face->is_valid_triangle()) {
+                std::cerr << "  ✗ Invalid triangle after surgery" << std::endl;
+                return false;
+            }
+            
+            // Проверка вырожденности
+            face->compute_geometry();
+            if (face->area < 1e-10f) {
+                std::cerr << "  ✗ Degenerate triangle after surgery" << std::endl;
+                return false;
+            }
+            
+            // Проверка качества
+            auto verts = face->get_vertices();
+            float quality = GeometricPredicates::compute_triangle_quality(
+                verts[0], verts[1], verts[2]);
+            
+            if (quality < 0.1f) {
+                std::cerr << "  ✗ Poor quality triangle after surgery: " << quality << std::endl;
+                return false;
+            }
+        }
+        
+        return true;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Вывод статистики
+    // ────────────────────────────────────────────────────────────────────
+    void print_statistics() const {
+        stats.print();
+    }
+    
+private:
+    // ────────────────────────────────────────────────────────────────────
+    // Link Condition (Dey et al. 1999)
+    // ────────────────────────────────────────────────────────────────────
+    bool check_link_condition(HEVertex* v1, HEVertex* v2) {
+        // Link condition: схлопывание сохраняет манифольдность ⟺
+        // link(v1) ∩ link(v2) = link(edge)
+        
+        auto neighbors_v1 = v1->get_neighbors();
+        auto neighbors_v2 = v2->get_neighbors();
+        
+        std::set<HEVertex*> set_v1(neighbors_v1.begin(), neighbors_v1.end());
+        std::set<HEVertex*> set_v2(neighbors_v2.begin(), neighbors_v2.end());
+        
+        // Пересечение соседей
+        std::vector<HEVertex*> common_neighbors;
+        for (HEVertex* v : set_v1) {
+            if (set_v2.count(v)) {
+                common_neighbors.push_back(v);
+            }
+        }
+        
+        // Для edge в треугольной сетке: должно быть ровно 2 общих соседа
+        return common_neighbors.size() == 2;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Выполнение edge collapse
+    // ────────────────────────────────────────────────────────────────────
+    bool perform_edge_collapse(HEHalfEdge* edge, const Vec3& new_position) {
+        // Делегируем HalfEdgeMesh, но с новой позицией
+        HEVertex* v_to = edge->to_vertex();
+        
+        bool success = mesh->collapse_edge(edge);
+        
+        if (success && v_to) {
+            v_to->position = new_position;
+        }
+        
+        return success;
+    }
+};
+
+#endif // ROBUST_MESH_SURGERY_H

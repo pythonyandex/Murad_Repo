@@ -1,0 +1,365 @@
+// main_pipeline.cpp
+// Главный пайплайн MB TopoFlow AI - интеграция всех модулей
+
+#include "mesh_structures.h"
+#include "curvature_calculator.cu"
+#include "ricci_flow_engine.cu"
+#include "defect_detector.h"
+#include "mesh_surgery.h"
+#include <iostream>
+#include <fstream>
+#include <chrono>
+
+// Класс для полного пайплайна обработки
+class TopoFlowPipeline {
+private:
+    TriangleMesh mesh;
+    RicciFlowParams ricci_params;
+    
+public:
+    TopoFlowPipeline() {
+        // Параметры по умолчанию
+        ricci_params.max_iterations = 100;
+        ricci_params.initial_dt = 0.01f;
+        ricci_params.tolerance = 1e-6f;
+        ricci_params.adaptive_timestep = true;
+        ricci_params.preserve_volume = true;
+    }
+    
+    // Загрузка сетки из OBJ файла
+    bool load_obj(const std::string& filename) {
+        std::ifstream file(filename);
+        if (!file.is_open()) {
+            std::cerr << "Cannot open file: " << filename << std::endl;
+            return false;
+        }
+        
+        std::vector<Vec3> positions;
+        std::vector<Face> faces;
+        
+        std::string line;
+        while (std::getline(file, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            
+            std::istringstream iss(line);
+            std::string prefix;
+            iss >> prefix;
+            
+            if (prefix == "v") {
+                // Вершина
+                float x, y, z;
+                iss >> x >> y >> z;
+                positions.push_back(Vec3(x, y, z));
+            }
+            else if (prefix == "f") {
+                // Грань
+                int v1, v2, v3;
+                char slash;
+                
+                // Поддержка формата v, v/vt, v/vt/vn, v//vn
+                std::string token;
+                std::vector<int> vertices;
+                
+                while (iss >> token) {
+                    size_t pos = token.find('/');
+                    int vertex_idx = std::stoi(token.substr(0, pos)) - 1; // OBJ индексы с 1
+                    vertices.push_back(vertex_idx);
+                }
+                
+                if (vertices.size() >= 3) {
+                    faces.push_back(Face(vertices[0], vertices[1], vertices[2], faces.size()));
+                }
+            }
+        }
+        
+        file.close();
+        
+        // Создание сетки
+        mesh.vertices.clear();
+        mesh.faces.clear();
+        
+        for (size_t i = 0; i < positions.size(); i++) {
+            mesh.vertices.push_back(Vertex(positions[i], i));
+        }
+        
+        mesh.faces = faces;
+        
+        std::cout << "Loaded mesh: " << mesh.vertices.size() << " vertices, "
+                  << mesh.faces.size() << " faces" << std::endl;
+        
+        return true;
+    }
+    
+    // Сохранение сетки в OBJ файл
+    bool save_obj(const std::string& filename) {
+        std::ofstream file(filename);
+        if (!file.is_open()) {
+            std::cerr << "Cannot open file for writing: " << filename << std::endl;
+            return false;
+        }
+        
+        file << "# MB TopoFlow AI - Processed Mesh\n";
+        file << "# Vertices: " << mesh.vertices.size() << "\n";
+        file << "# Faces: " << mesh.faces.size() << "\n\n";
+        
+        // Запись вершин
+        for (const Vertex& v : mesh.vertices) {
+            file << "v " << v.position.x << " " << v.position.y << " " 
+                 << v.position.z << "\n";
+        }
+        
+        file << "\n";
+        
+        // Запись граней
+        for (const Face& f : mesh.faces) {
+            file << "f " << (f.v[0] + 1) << " " << (f.v[1] + 1) << " " 
+                 << (f.v[2] + 1) << "\n";
+        }
+        
+        file.close();
+        
+        std::cout << "Saved mesh to: " << filename << std::endl;
+        return true;
+    }
+    
+    // Полный пайплайн обработки
+    void process() {
+        auto start_time = std::chrono::high_resolution_clock::now();
+        
+        std::cout << "\n=== MB TopoFlow AI Pipeline ===" << std::endl;
+        std::cout << "Starting mesh processing...\n" << std::endl;
+        
+        // 1. Построение топологической структуры
+        std::cout << "Step 1: Building half-edge structure..." << std::endl;
+        mesh.build_halfedge_structure();
+        
+        // 2. Предварительный топологический анализ
+        std::cout << "\nStep 2: Initial topology analysis..." << std::endl;
+        TopologyAnalysis initial_analysis = analyze_topology();
+        print_topology_analysis(initial_analysis, "Initial");
+        
+        // 3. Детекция дефектов
+        std::cout << "\nStep 3: Detecting defects..." << std::endl;
+        DefectDetector detector(&mesh);
+        std::vector<Defect> defects = detector.detect_all_defects();
+        
+        // 4. Топологическая хирургия
+        if (!defects.empty()) {
+            std::cout << "\nStep 4: Performing mesh surgery..." << std::endl;
+            MeshSurgeryEngine surgery(&mesh);
+            surgery.repair_mesh(defects);
+            
+            // Пересоздание структуры после ремонта
+            mesh.build_halfedge_structure();
+        } else {
+            std::cout << "\nStep 4: No defects found, skipping surgery." << std::endl;
+        }
+        
+        // 5. Вычисление кривизн
+        std::cout << "\nStep 5: Computing curvatures..." << std::endl;
+        mesh.upload_to_gpu();
+        CurvatureCalculatorCUDA curvature_calc(&mesh);
+        CurvatureData curvatures = curvature_calc.compute_curvatures();
+        
+        std::cout << "  Average mean curvature: " << curvatures.avg_mean_curvature << std::endl;
+        std::cout << "  Average Gaussian curvature: " << curvatures.avg_gauss_curvature << std::endl;
+        
+        // 6. Применение потока Риччи
+        std::cout << "\nStep 6: Applying Ricci Flow..." << std::endl;
+        RicciFlowEngine ricci_engine(&mesh, ricci_params);
+        RicciFlowResult ricci_result = ricci_engine.solve();
+        
+        mesh = ricci_result.final_mesh;
+        
+        // 7. Финальный анализ
+        std::cout << "\nStep 7: Final topology analysis..." << std::endl;
+        mesh.build_halfedge_structure();
+        TopologyAnalysis final_analysis = analyze_topology();
+        print_topology_analysis(final_analysis, "Final");
+        
+        auto end_time = std::chrono::high_resolution_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            end_time - start_time);
+        
+        std::cout << "\n=== Pipeline Complete ===" << std::endl;
+        std::cout << "Total processing time: " << duration.count() / 1000.0 << " seconds" 
+                  << std::endl;
+        
+        // Вывод статистики улучшения
+        print_improvement_stats(initial_analysis, final_analysis, ricci_result);
+    }
+    
+    void set_ricci_params(const RicciFlowParams& params) {
+        ricci_params = params;
+    }
+    
+private:
+    TopologyAnalysis analyze_topology() {
+        TopologyAnalysis analysis;
+        
+        analysis.num_vertices = mesh.vertices.size();
+        analysis.num_edges = mesh.halfedges.size() / 2;
+        analysis.num_faces = mesh.faces.size();
+        analysis.euler_characteristic = mesh.euler_characteristic();
+        analysis.genus = mesh.genus();
+        analysis.is_manifold = mesh.is_manifold();
+        analysis.is_closed = mesh.is_closed();
+        
+        // Подсчет граничных петель
+        analysis.num_boundary_loops = 0;
+        std::set<int> visited;
+        for (const Vertex& v : mesh.vertices) {
+            if (v.is_boundary && !visited.count(v.id)) {
+                analysis.num_boundary_loops++;
+                // Обход граничной петли
+                int current = v.id;
+                while (current != -1 && !visited.count(current)) {
+                    visited.insert(current);
+                    auto neighbors = mesh.get_vertex_neighbors(current);
+                    current = -1;
+                    for (int n : neighbors) {
+                        if (mesh.vertices[n].is_boundary && !visited.count(n)) {
+                            current = n;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        
+        // Геометрические свойства
+        analysis.surface_area = mesh.compute_surface_area();
+        analysis.volume = mesh.compute_volume();
+        mesh.compute_bounding_box(analysis.bbox_min, analysis.bbox_max);
+        
+        return analysis;
+    }
+    
+    void print_topology_analysis(const TopologyAnalysis& analysis, 
+                                 const std::string& label) {
+        std::cout << "\n" << label << " Topology:" << std::endl;
+        std::cout << "  Vertices: " << analysis.num_vertices << std::endl;
+        std::cout << "  Edges: " << analysis.num_edges << std::endl;
+        std::cout << "  Faces: " << analysis.num_faces << std::endl;
+        std::cout << "  Euler characteristic: " << analysis.euler_characteristic << std::endl;
+        std::cout << "  Genus: " << analysis.genus << std::endl;
+        std::cout << "  Manifold: " << (analysis.is_manifold ? "Yes" : "No") << std::endl;
+        std::cout << "  Closed: " << (analysis.is_closed ? "Yes" : "No") << std::endl;
+        std::cout << "  Boundary loops: " << analysis.num_boundary_loops << std::endl;
+        std::cout << "  Surface area: " << analysis.surface_area << std::endl;
+        std::cout << "  Volume: " << analysis.volume << std::endl;
+    }
+    
+    void print_improvement_stats(const TopologyAnalysis& before,
+                                const TopologyAnalysis& after,
+                                const RicciFlowResult& ricci) {
+        std::cout << "\n=== Improvement Statistics ===" << std::endl;
+        
+        std::cout << "Topology improvements:" << std::endl;
+        std::cout << "  Manifold: " << (before.is_manifold ? "Yes" : "No") 
+                  << " -> " << (after.is_manifold ? "Yes" : "No") << std::endl;
+        std::cout << "  Boundary loops: " << before.num_boundary_loops 
+                  << " -> " << after.num_boundary_loops << std::endl;
+        
+        std::cout << "\nGeometry improvements:" << std::endl;
+        std::cout << "  Energy reduction: " 
+                  << ((ricci.initial_energy - ricci.final_energy) / ricci.initial_energy * 100.0f)
+                  << "%" << std::endl;
+        std::cout << "  Iterations performed: " << ricci.iterations_performed << std::endl;
+        std::cout << "  Converged: " << (ricci.converged ? "Yes" : "No") << std::endl;
+        
+        float volume_change = std::abs(after.volume - before.volume) / before.volume * 100.0f;
+        std::cout << "  Volume change: " << volume_change << "%" << std::endl;
+    }
+};
+
+// Пример использования
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::cout << "Usage: " << argv[0] << " <input.obj> <output.obj>" << std::endl;
+        std::cout << "\nExample: " << argv[0] << " mesh_with_defects.obj repaired_mesh.obj" 
+                  << std::endl;
+        return 1;
+    }
+    
+    std::string input_file = argv[1];
+    std::string output_file = argv[2];
+    
+    try {
+        TopoFlowPipeline pipeline;
+        
+        // Загрузка сетки
+        if (!pipeline.load_obj(input_file)) {
+            return 1;
+        }
+        
+        // Настройка параметров (опционально)
+        RicciFlowParams params;
+        params.max_iterations = 100;
+        params.initial_dt = 0.01f;
+        params.tolerance = 1e-6f;
+        params.adaptive_timestep = true;
+        params.preserve_volume = true;
+        params.log_frequency = 10;
+        
+        pipeline.set_ricci_params(params);
+        
+        // Выполнение обработки
+        pipeline.process();
+        
+        // Сохранение результата
+        pipeline.save_obj(output_file);
+        
+        std::cout << "\nProcessing complete! Output saved to: " << output_file << std::endl;
+        
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << std::endl;
+        return 1;
+    }
+    
+    return 0;
+}
+
+/*
+=============================================================================
+КОМПИЛЯЦИЯ И ИСПОЛЬЗОВАНИЕ:
+
+1. Компиляция с CUDA:
+   nvcc -o topoflow main_pipeline.cpp mesh_structures.cpp \
+        curvature_calculator.cu ricci_flow_engine.cu \
+        -O3 -std=c++14 -lcudart
+
+2. Базовое использование:
+   ./topoflow input_mesh.obj output_mesh.obj
+
+3. Дополнительные примеры:
+   
+   // Обработка модели с дефектами
+   ./topoflow broken_model.obj fixed_model.obj
+   
+   // Сглаживание шумной сканированной модели
+   ./topoflow scanned_mesh.obj smoothed_mesh.obj
+
+=============================================================================
+СТРУКТУРА ПРОЕКТА:
+
+mesh_structures.h/.cpp       - Базовые структуры данных
+curvature_calculator.cu       - CUDA вычисление кривизн
+ricci_flow_engine.cu          - CUDA движок потока Риччи
+defect_detector.h             - Детекция топологических дефектов
+mesh_surgery.h                - Топологическая хирургия
+main_pipeline.cpp             - Главный пайплайн
+
+=============================================================================
+ВОЗМОЖНОСТИ:
+
+✓ Автоматическая детекция и исправление топологических дефектов
+✓ CUDA-ускоренное вычисление кривизн
+✓ Стабилизация геометрии через поток Риччи
+✓ Сохранение объема при деформации
+✓ Адаптивный шаг времени для быстрой сходимости
+✓ Детальное логирование процесса обработки
+✓ Поддержка OBJ формата
+
+=============================================================================
+*/

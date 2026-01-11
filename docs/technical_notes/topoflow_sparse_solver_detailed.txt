@@ -1,0 +1,612 @@
+// sparse_linear_system_detailed.cu
+// ДЕТАЛЬНАЯ РЕАЛИЗАЦИЯ: Решение разреженных систем для Ricci Flow
+
+#include <cuda_runtime.h>
+#include <cusparse.h>
+#include <cublas_v2.h>
+#include <cusolverSp.h>
+#include <vector>
+#include <iostream>
+#include <memory>
+#include <chrono>
+
+// ============================================================================
+// ОБОСНОВАНИЕ ВЫБОРА РЕШАТЕЛЯ
+// ============================================================================
+/*
+ВЫБОР: Preconditioned Conjugate Gradient (PCG) с Incomplete Cholesky (IC0)
+
+ПОЧЕМУ PCG:
+1. Матрица Лапласа-Бельтрами симметрична и положительно полуопределена
+2. Разреженность: ~6-8 ненулевых элементов на строку (треугольная сетка)
+3. Размерность: 10K-1M вершин → прямые методы слишком медленны
+4. Итерационный характер Ricci Flow → warm start между шагами
+
+ПОЧЕМУ Incomplete Cholesky (IC0):
+1. Лучший прекондиционер для симметричных положительных систем
+2. Сохраняет структуру разреженности
+3. cuSPARSE имеет оптимизированную реализацию
+4. Типичное ускорение сходимости: 5-10x
+
+АЛЬТЕРНАТИВЫ (отклонены):
+- GMRES: медленнее для симметричных систем
+- BiCGSTAB: нестабилен для почти вырожденных систем
+- Multigrid: слишком сложная реализация для произвольных сеток
+- Прямые методы (Cholesky): O(n^1.5) для 2D сеток → неприемлемо
+*/
+
+// ============================================================================
+// КЛАСС: Разреженная матрица в CSR формате
+// ============================================================================
+
+class SparseMatrix {
+public:
+    int rows, cols, nnz;
+    
+    // Host данные
+    std::vector<float> h_values;
+    std::vector<int> h_col_indices;
+    std::vector<int> h_row_offsets;
+    
+    // Device данные
+    float *d_values = nullptr;
+    int *d_col_indices = nullptr;
+    int *d_row_offsets = nullptr;
+    
+    // cuSPARSE дескрипторы
+    cusparseSpMatDescr_t mat_descriptor = nullptr;
+    
+    SparseMatrix(int r, int c) : rows(r), cols(c), nnz(0) {
+        h_row_offsets.resize(rows + 1, 0);
+    }
+    
+    ~SparseMatrix() {
+        free_device();
+        if (mat_descriptor) cusparseDestroySpMat(mat_descriptor);
+    }
+    
+    // Построение матрицы Лапласа-Бельтрами из сетки
+    void build_from_mesh(const TriangleMesh& mesh);
+    
+    // Копирование на GPU
+    void upload_to_device();
+    
+    // Освобождение GPU памяти
+    void free_device();
+    
+    // Создание cuSPARSE дескриптора
+    void create_cusparse_descriptor(cusparseHandle_t handle);
+};
+
+void SparseMatrix::build_from_mesh(const TriangleMesh& mesh) {
+    int n = mesh.vertices.size();
+    
+    // Оценка nnz (для треугольной сетки: ~7 элементов на строку)
+    h_values.reserve(n * 7);
+    h_col_indices.reserve(n * 7);
+    
+    std::cout << "[Laplace-Beltrami] Building matrix for " << n << " vertices..." << std::endl;
+    
+    // Для каждой вершины i
+    for (int i = 0; i < n; i++) {
+        h_row_offsets[i] = h_values.size();
+        
+        const Vertex& vi = mesh.vertices[i];
+        Vec3 pos_i = vi.position;
+        
+        auto neighbors = mesh.get_vertex_neighbors(i);
+        auto faces = mesh.get_vertex_faces(i);
+        
+        // Вычисление котангенсных весов
+        std::map<int, float> weights;  // neighbor_id -> weight
+        float diagonal_weight = 0.0f;
+        
+        for (int neighbor_id : neighbors) {
+            Vec3 pos_j = mesh.vertices[neighbor_id].position;
+            
+            // Найти два треугольника, разделяющих ребро (i, neighbor_id)
+            float cotan_sum = 0.0f;
+            int shared_triangles = 0;
+            
+            for (int face_id : faces) {
+                const Face& face = mesh.faces[face_id];
+                
+                // Проверка, содержит ли грань соседа
+                bool has_neighbor = false;
+                int third_vertex = -1;
+                
+                for (int k = 0; k < 3; k++) {
+                    if (face.v[k] == neighbor_id) has_neighbor = true;
+                    else if (face.v[k] != i) third_vertex = face.v[k];
+                }
+                
+                if (has_neighbor && third_vertex != -1) {
+                    Vec3 pos_k = mesh.vertices[third_vertex].position;
+                    
+                    // Котангенс угла при вершине k
+                    Vec3 e1 = pos_i - pos_k;
+                    Vec3 e2 = pos_j - pos_k;
+                    
+                    float dot_prod = e1.dot(e2);
+                    float cross_len = e1.cross(e2).length();
+                    
+                    if (cross_len > 1e-10f) {
+                        float cotan = dot_prod / cross_len;
+                        
+                        // Ограничение котангенса для численной стабильности
+                        cotan = std::max(-10.0f, std::min(cotan, 10.0f));
+                        
+                        cotan_sum += cotan;
+                        shared_triangles++;
+                    }
+                }
+            }
+            
+            if (shared_triangles > 0) {
+                float weight = cotan_sum * 0.5f;  // Нормализация
+                
+                // Дополнительная проверка на разумность
+                if (std::isfinite(weight) && std::abs(weight) < 1e6f) {
+                    weights[neighbor_id] = weight;
+                    diagonal_weight += weight;
+                }
+            }
+        }
+        
+        // Добавление недиагональных элементов (упорядоченно по col_index)
+        for (const auto& [neighbor_id, weight] : weights) {
+            h_col_indices.push_back(neighbor_id);
+            h_values.push_back(weight);
+        }
+        
+        // Диагональный элемент: -sum(weights)
+        h_col_indices.push_back(i);
+        h_values.push_back(-diagonal_weight);
+        
+        // Сортировка элементов строки по col_index (требование CSR)
+        int row_start = h_row_offsets[i];
+        int row_end = h_values.size();
+        
+        std::vector<std::pair<int, float>> row_elements;
+        for (int j = row_start; j < row_end; j++) {
+            row_elements.push_back({h_col_indices[j], h_values[j]});
+        }
+        
+        std::sort(row_elements.begin(), row_elements.end());
+        
+        for (int j = 0; j < (int)row_elements.size(); j++) {
+            h_col_indices[row_start + j] = row_elements[j].first;
+            h_values[row_start + j] = row_elements[j].second;
+        }
+    }
+    
+    h_row_offsets[n] = h_values.size();
+    nnz = h_values.size();
+    
+    std::cout << "[Laplace-Beltrami] Matrix built: " << rows << "x" << cols 
+              << ", NNZ=" << nnz << " (sparsity: " 
+              << (1.0f - (float)nnz/(rows*cols)) * 100.0f << "%)" << std::endl;
+    
+    // Проверка симметричности (важно для PCG)
+    verify_symmetry();
+}
+
+void SparseMatrix::verify_symmetry() {
+    float max_asymmetry = 0.0f;
+    int asymmetric_count = 0;
+    
+    for (int i = 0; i < rows; i++) {
+        for (int idx = h_row_offsets[i]; idx < h_row_offsets[i+1]; idx++) {
+            int j = h_col_indices[idx];
+            if (i >= j) continue;  // Проверяем только верхний треугольник
+            
+            float a_ij = h_values[idx];
+            
+            // Найти a_ji
+            float a_ji = 0.0f;
+            bool found = false;
+            
+            for (int idx2 = h_row_offsets[j]; idx2 < h_row_offsets[j+1]; idx2++) {
+                if (h_col_indices[idx2] == i) {
+                    a_ji = h_values[idx2];
+                    found = true;
+                    break;
+                }
+            }
+            
+            if (found) {
+                float diff = std::abs(a_ij - a_ji);
+                if (diff > max_asymmetry) max_asymmetry = diff;
+                if (diff > 1e-6f) asymmetric_count++;
+            }
+        }
+    }
+    
+    std::cout << "[Symmetry Check] Max asymmetry: " << max_asymmetry 
+              << ", Count: " << asymmetric_count << std::endl;
+    
+    if (max_asymmetry > 0.01f) {
+        std::cerr << "WARNING: Matrix is not sufficiently symmetric for PCG!" << std::endl;
+    }
+}
+
+void SparseMatrix::upload_to_device() {
+    cudaMalloc(&d_values, nnz * sizeof(float));
+    cudaMalloc(&d_col_indices, nnz * sizeof(int));
+    cudaMalloc(&d_row_offsets, (rows + 1) * sizeof(int));
+    
+    cudaMemcpy(d_values, h_values.data(), nnz * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_col_indices, h_col_indices.data(), nnz * sizeof(int), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_row_offsets, h_row_offsets.data(), (rows + 1) * sizeof(int), cudaMemcpyHostToDevice);
+}
+
+void SparseMatrix::free_device() {
+    if (d_values) cudaFree(d_values);
+    if (d_col_indices) cudaFree(d_col_indices);
+    if (d_row_offsets) cudaFree(d_row_offsets);
+    
+    d_values = nullptr;
+    d_col_indices = nullptr;
+    d_row_offsets = nullptr;
+}
+
+void SparseMatrix::create_cusparse_descriptor(cusparseHandle_t handle) {
+    cusparseCreateCsr(&mat_descriptor, rows, cols, nnz,
+                     d_row_offsets, d_col_indices, d_values,
+                     CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                     CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F);
+}
+
+// ============================================================================
+// КЛАСС: PCG решатель с Incomplete Cholesky прекондиционером
+// ============================================================================
+
+class PCGSolverWithIC0 {
+private:
+    cusparseHandle_t cusparse_handle;
+    cublasHandle_t cublas_handle;
+    cusolverSpHandle_t cusolver_handle;
+    
+    SparseMatrix* matrix;
+    int n;
+    
+    // GPU векторы для PCG
+    float *d_x, *d_b, *d_r, *d_p, *d_Ap, *d_z;
+    
+    // Прекондиционер (Incomplete Cholesky)
+    csric02Info_t ic_info = nullptr;
+    float *d_ic_values = nullptr;  // Факторизованная матрица L
+    void *d_ic_buffer = nullptr;
+    size_t ic_buffer_size = 0;
+    
+    // Буферы для SpMV
+    void *d_spmv_buffer = nullptr;
+    size_t spmv_buffer_size = 0;
+    
+    // Дескрипторы векторов
+    cusparseDnVecDescr_t vec_x, vec_b, vec_r, vec_p, vec_Ap, vec_z;
+    
+    bool initialized = false;
+    
+public:
+    PCGSolverWithIC0() {
+        cusparseCreate(&cusparse_handle);
+        cublasCreate(&cublas_handle);
+        cusolverSpCreate(&cusolver_handle);
+    }
+    
+    ~PCGSolverWithIC0() {
+        cleanup();
+        cusparseDestroy(cusparse_handle);
+        cublasDestroy(cublas_handle);
+        cusolverSpDestroy(cusolver_handle);
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Инициализация с матрицей
+    // ────────────────────────────────────────────────────────────────────
+    void initialize(SparseMatrix* A) {
+        if (initialized) cleanup();
+        
+        matrix = A;
+        n = A->rows;
+        
+        std::cout << "\n[PCG Solver] Initializing..." << std::endl;
+        
+        // Загрузка матрицы на GPU
+        if (!A->d_values) {
+            A->upload_to_device();
+        }
+        
+        // Создание дескриптора матрицы
+        A->create_cusparse_descriptor(cusparse_handle);
+        
+        // Выделение векторов
+        cudaMalloc(&d_x, n * sizeof(float));
+        cudaMalloc(&d_b, n * sizeof(float));
+        cudaMalloc(&d_r, n * sizeof(float));
+        cudaMalloc(&d_p, n * sizeof(float));
+        cudaMalloc(&d_Ap, n * sizeof(float));
+        cudaMalloc(&d_z, n * sizeof(float));
+        
+        // Создание дескрипторов векторов
+        cusparseCreateDnVec(&vec_x, n, d_x, CUDA_R_32F);
+        cusparseCreateDnVec(&vec_b, n, d_b, CUDA_R_32F);
+        cusparseCreateDnVec(&vec_r, n, d_r, CUDA_R_32F);
+        cusparseCreateDnVec(&vec_p, n, d_p, CUDA_R_32F);
+        cusparseCreateDnVec(&vec_Ap, n, d_Ap, CUDA_R_32F);
+        cusparseCreateDnVec(&vec_z, n, d_z, CUDA_R_32F);
+        
+        // Выделение буфера для SpMV
+        float alpha = 1.0f, beta = 0.0f;
+        cusparseSpMV_bufferSize(cusparse_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                               &alpha, A->mat_descriptor, vec_p, &beta, vec_Ap,
+                               CUDA_R_32F, CUSPARSE_SPMV_ALG_DEFAULT, &spmv_buffer_size);
+        cudaMalloc(&d_spmv_buffer, spmv_buffer_size);
+        
+        // Построение Incomplete Cholesky прекондиционера
+        build_ic0_preconditioner();
+        
+        initialized = true;
+        std::cout << "[PCG Solver] Initialization complete" << std::endl;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Построение IC(0) прекондиционера
+    // ────────────────────────────────────────────────────────────────────
+    void build_ic0_preconditioner() {
+        std::cout << "[IC0 Preconditioner] Building..." << std::endl;
+        
+        auto start = std::chrono::high_resolution_clock::now();
+        
+        // Копирование матрицы для факторизации
+        cudaMalloc(&d_ic_values, matrix->nnz * sizeof(float));
+        cudaMemcpy(d_ic_values, matrix->d_values, matrix->nnz * sizeof(float), 
+                   cudaMemcpyDeviceToDevice);
+        
+        // Создание info структуры
+        cusparseCreateCsric02Info(&ic_info);
+        
+        // Анализ структуры разреженности
+        cusparseMatDescr_t mat_desc;
+        cusparseCreateMatDescr(&mat_desc);
+        cusparseSetMatType(mat_desc, CUSPARSE_MATRIX_TYPE_GENERAL);
+        cusparseSetMatIndexBase(mat_desc, CUSPARSE_INDEX_BASE_ZERO);
+        
+        // Определение размера буфера
+        cusparseScsric02_bufferSize(cusparse_handle, n, matrix->nnz,
+                                   mat_desc, d_ic_values, matrix->d_row_offsets,
+                                   matrix->d_col_indices, ic_info, &ic_buffer_size);
+        
+        cudaMalloc(&d_ic_buffer, ic_buffer_size);
+        
+        // Анализ (однократно)
+        cusparseScsric02_analysis(cusparse_handle, n, matrix->nnz,
+                                 mat_desc, d_ic_values, matrix->d_row_offsets,
+                                 matrix->d_col_indices, ic_info,
+                                 CUSPARSE_SOLVE_POLICY_USE_LEVEL, d_ic_buffer);
+        
+        // Проверка на ноли на диагонали
+        int structural_zero, numerical_zero;
+        cusparseXcsric02_zeroPivot(cusparse_handle, ic_info, &structural_zero);
+        
+        if (structural_zero >= 0) {
+            std::cerr << "WARNING: Structural zero at position " << structural_zero << std::endl;
+        }
+        
+        // Факторизация: A ≈ L * L^T
+        cusparseScsric02(cusparse_handle, n, matrix->nnz,
+                        mat_desc, d_ic_values, matrix->d_row_offsets,
+                        matrix->d_col_indices, ic_info,
+                        CUSPARSE_SOLVE_POLICY_USE_LEVEL, d_ic_buffer);
+        
+        cusparseXcsric02_zeroPivot(cusparse_handle, ic_info, &numerical_zero);
+        
+        if (numerical_zero >= 0) {
+            std::cerr << "WARNING: Numerical zero at position " << numerical_zero << std::endl;
+        }
+        
+        cusparseDestroyMatDescr(mat_desc);
+        
+        auto end = std::chrono::high_resolution_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
+        
+        std::cout << "[IC0 Preconditioner] Built in " << duration.count() << " ms" << std::endl;
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Применение прекондиционера: z = M^(-1) * r
+    // ────────────────────────────────────────────────────────────────────
+    void apply_preconditioner(float* d_input, float* d_output) {
+        // Решение L * y = r (forward substitution)
+        float alpha = 1.0f;
+        cusparseMatDescr_t mat_desc;
+        cusparseCreateMatDescr(&mat_desc);
+        cusparseSetMatType(mat_desc, CUSPARSE_MATRIX_TYPE_GENERAL);
+        cusparseSetMatFillMode(mat_desc, CUSPARSE_FILL_MODE_LOWER);
+        cusparseSetMatDiagType(mat_desc, CUSPARSE_DIAG_TYPE_NON_UNIT);
+        
+        cusparseScsrsv2_solve(cusparse_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                             n, matrix->nnz, &alpha,
+                             mat_desc, d_ic_values, matrix->d_row_offsets, matrix->d_col_indices,
+                             ic_info, d_input, d_output, CUSPARSE_SOLVE_POLICY_USE_LEVEL,
+                             d_ic_buffer);
+        
+        // Решение L^T * z = y (backward substitution)
+        cusparseSetMatFillMode(mat_desc, CUSPARSE_FILL_MODE_UPPER);
+        
+        cudaMemcpy(d_input, d_output, n * sizeof(float), cudaMemcpyDeviceToDevice);
+        
+        cusparseScsrsv2_solve(cusparse_handle, CUSPARSE_OPERATION_TRANSPOSE,
+                             n, matrix->nnz, &alpha,
+                             mat_desc, d_ic_values, matrix->d_row_offsets, matrix->d_col_indices,
+                             ic_info, d_input, d_output, CUSPARSE_SOLVE_POLICY_USE_LEVEL,
+                             d_ic_buffer);
+        
+        cusparseDestroyMatDescr(mat_desc);
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // ГЛАВНЫЙ МЕТОД: Решение Ax = b
+    // ────────────────────────────────────────────────────────────────────
+    bool solve(const std::vector<float>& b, std::vector<float>& x,
+               int max_iter = 1000, float tol = 1e-6f) {
+        
+        std::cout << "\n[PCG] Starting solve..." << std::endl;
+        std::cout << "      Max iterations: " << max_iter << std::endl;
+        std::cout << "      Tolerance: " << tol << std::endl;
+        
+        auto solve_start = std::chrono::high_resolution_clock::now();
+        
+        // Копирование RHS на GPU
+        cudaMemcpy(d_b, b.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        
+        // Начальное приближение (warm start или zero)
+        if (x.empty()) {
+            x.resize(n, 0.0f);
+            cudaMemset(d_x, 0, n * sizeof(float));
+        } else {
+            cudaMemcpy(d_x, x.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        }
+        
+        float alpha = 1.0f, beta = 0.0f, neg_alpha;
+        
+        // r = b - A*x
+        cusparseSpMV(cusparse_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                    &alpha, matrix->mat_descriptor, vec_x, &beta, vec_Ap,
+                    CUDA_R_32F, CUSPARSE_SPMV_ALG_DEFAULT, d_spmv_buffer);
+        
+        // r = b - Ap
+        alpha = 1.0f; beta = -1.0f;
+        cublasSaxpby(cublas_handle, n, &alpha, d_b, 1, &beta, d_Ap, 1);
+        cudaMemcpy(d_r, d_Ap, n * sizeof(float), cudaMemcpyDeviceToDevice);
+        beta = -1.0f;
+        cublasSaxpy(cublas_handle, n, &beta, d_Ap, 1, d_r, 1);
+        
+        // z = M^(-1) * r
+        apply_preconditioner(d_r, d_z);
+        
+        // p = z
+        cudaMemcpy(d_p, d_z, n * sizeof(float), cudaMemcpyDeviceToDevice);
+        
+        // rz_old = r^T * z
+        float rz_old, rz_new;
+        cublasSdot(cublas_handle, n, d_r, 1, d_z, 1, &rz_old);
+        
+        float initial_residual = std::sqrt(rz_old);
+        float residual_norm = initial_residual;
+        
+        std::cout << "[PCG] Initial residual: " << initial_residual << std::endl;
+        
+        int iter;
+        for (iter = 0; iter < max_iter; iter++) {
+            // Ap = A * p
+            alpha = 1.0f; beta = 0.0f;
+            cusparseSpMV(cusparse_handle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+                        &alpha, matrix->mat_descriptor, vec_p, &beta, vec_Ap,
+                        CUDA_R_32F, CUSPARSE_SPMV_ALG_DEFAULT, d_spmv_buffer);
+            
+            // alpha = rz_old / (p^T * Ap)
+            float pAp;
+            cublasSdot(cublas_handle, n, d_p, 1, d_Ap, 1, &pAp);
+            
+            if (std::abs(pAp) < 1e-20f) {
+                std::cerr << "[PCG] WARNING: pAp near zero at iteration " << iter << std::endl;
+                break;
+            }
+            
+            alpha = rz_old / pAp;
+            
+            // x = x + alpha * p
+            cublasSaxpy(cublas_handle, n, &alpha, d_p, 1, d_x, 1);
+            
+            // r = r - alpha * Ap
+            neg_alpha = -alpha;
+            cublasSaxpy(cublas_handle, n, &neg_alpha, d_Ap, 1, d_r, 1);
+            
+            // Проверка сходимости
+            float rnorm;
+            cublasSnrm2(cublas_handle, n, d_r, 1, &rnorm);
+            residual_norm = rnorm;
+            
+            if (iter % 50 == 0 || residual_norm < tol * initial_residual) {
+                std::cout << "[PCG] Iter " << iter << ": residual = " << residual_norm
+                          << " (relative: " << residual_norm / initial_residual << ")" << std::endl;
+            }
+            
+            if (residual_norm < tol * initial_residual) {
+                std::cout << "[PCG] ✓ Converged in " << iter << " iterations" << std::endl;
+                break;
+            }
+            
+            // z = M^(-1) * r
+            apply_preconditioner(d_r, d_z);
+            
+            // beta = rz_new / rz_old
+            cublasSdot(cublas_handle, n, d_r, 1, d_z, 1, &rz_new);
+            beta = rz_new / rz_old;
+            
+            // p = z + beta * p
+            cublasSscal(cublas_handle, n, &beta, d_p, 1);
+            alpha = 1.0f;
+            cublasSaxpy(cublas_handle, n, &alpha, d_z, 1, d_p, 1);
+            
+            rz_old = rz_new;
+        }
+        
+        // Копирование решения обратно
+        cudaMemcpy(x.data(), d_x, n * sizeof(float), cudaMemcpyDeviceToHost);
+        
+        auto solve_end = std::chrono::high_resolution_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            solve_end - solve_start);
+        
+        std::cout << "[PCG] Solve time: " << duration.count() << " ms" << std::endl;
+        std::cout << "[PCG] Final residual: " << residual_norm << std::endl;
+        std::cout << "[PCG] Relative residual: " << residual_norm / initial_residual << std::endl;
+        
+        return (residual_norm < tol * initial_residual);
+    }
+    
+    void cleanup() {
+        if (!initialized) return;
+        
+        cudaFree(d_x);
+        cudaFree(d_b);
+        cudaFree(d_r);
+        cudaFree(d_p);
+        cudaFree(d_Ap);
+        cudaFree(d_z);
+        cudaFree(d_ic_values);
+        cudaFree(d_ic_buffer);
+        cudaFree(d_spmv_buffer);
+        
+        cusparseDestroyDnVec(vec_x);
+        cusparseDestroyDnVec(vec_b);
+        cusparseDestroyDnVec(vec_r);
+        cusparseDestroyDnVec(vec_p);
+        cusparseDestroyDnVec(vec_Ap);
+        cusparseDestroyDnVec(vec_z);
+        
+        if (ic_info) cusparseDestroyCsric02Info(ic_info);
+        
+        initialized = false;
+    }
+};
+
+// ============================================================================
+// ПРИМЕР ИСПОЛЬЗОВАНИЯ В RICCI FLOW
+// ============================================================================
+
+/*
+void ricci_flow_implicit_step(TriangleMesh& mesh, float dt) {
+    // Построение системы: (I - dt * L) * x_new = x_old
+    // где L — оператор Лапласа-Бельтрами
+    
+    SparseMatrix L(mesh.vertices.size(), mesh.vertices.size());
+    L.build_from_mesh(mesh);
+    
+    // Модификация: A = I - dt * L
+    for (int i = 0; i < L.rows; i++) {
+        for (int idx = L.h_row_offsets[i]; idx < L.h_row_offsets[i+1]; idx++) {
+            int j = L.h_col_indices[idx

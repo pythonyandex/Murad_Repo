@@ -1,0 +1,466 @@
+// edge_based_ricci_flow.cu
+// Формальная реализация Edge-based Ricci Flow
+// ∂g_ij/∂t = -κ_ij · g_ij
+
+#include "geometric_state.h"
+#include <cuda_runtime.h>
+#include <cmath>
+#include <algorithm>
+
+// ============================================================================
+// CUDA KERNELS: Edge-based Ricci Flow
+// ============================================================================
+
+// Kernel: Вычисление дискретной кривизны ребра κ_ij
+__global__ void compute_edge_curvature_kernel(
+    const Vec3* vertices,
+    const Face* faces,
+    const int* edge_face_map,    // edge_id → [face_left, face_right]
+    const int* edge_vertex_map,  // edge_id → [v_i, v_j]
+    float* edge_curvatures,      // OUTPUT: κ_ij
+    int num_edges
+) {
+    int eid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (eid >= num_edges) return;
+    
+    int face_left = edge_face_map[eid * 2];
+    int face_right = edge_face_map[eid * 2 + 1];
+    
+    // Граничное ребро
+    if (face_left == -1 || face_right == -1) {
+        edge_curvatures[eid] = 0.0f;
+        return;
+    }
+    
+    int vi = edge_vertex_map[eid * 2];
+    int vj = edge_vertex_map[eid * 2 + 1];
+    
+    const Face& f_left = faces[face_left];
+    const Face& f_right = faces[face_right];
+    
+    // Найти углы θ_left и θ_right против ребра e_ij
+    auto find_angle = [&](const Face& f, int v1, int v2) -> float {
+        // Найти третью вершину
+        int v_opposite = -1;
+        for (int k = 0; k < 3; k++) {
+            if (f.v[k] != v1 && f.v[k] != v2) {
+                v_opposite = f.v[k];
+                break;
+            }
+        }
+        
+        if (v_opposite == -1) return 0.0f;
+        
+        Vec3 p_opp = vertices[v_opposite];
+        Vec3 p1 = vertices[v1];
+        Vec3 p2 = vertices[v2];
+        
+        Vec3 e1 = (p1 - p_opp).normalized();
+        Vec3 e2 = (p2 - p_opp).normalized();
+        
+        float cos_angle = fminf(fmaxf(e1.dot(e2), -1.0f), 1.0f);
+        return acosf(cos_angle);
+    };
+    
+    float theta_left = find_angle(f_left, vi, vj);
+    float theta_right = find_angle(f_right, vi, vj);
+    
+    // Дискретная кривизна ребра: κ_ij = π - (θ_L + θ_R)
+    float curvature = M_PI - (theta_left + theta_right);
+    
+    edge_curvatures[eid] = curvature;
+}
+
+// Kernel: Обновление метрики по формуле g_ij^(n+1) = g_ij^n · exp(-δt · κ_ij)
+__global__ void update_edge_metric_kernel(
+    float* edge_lengths,         // INPUT/OUTPUT: g_ij
+    const float* edge_curvatures, // INPUT: κ_ij
+    float dt,
+    int num_edges
+) {
+    int eid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (eid >= num_edges) return;
+    
+    float g_old = edge_lengths[eid];
+    float kappa = edge_curvatures[eid];
+    
+    // Экспоненциальное обновление
+    float g_new = g_old * expf(-dt * kappa);
+    
+    // Ограничение для стабильности
+    const float g_min = 1e-6f;
+    const float g_max = 1e6f;
+    
+    g_new = fmaxf(g_new, g_min);
+    g_new = fminf(g_new, g_max);
+    
+    edge_lengths[eid] = g_new;
+}
+
+// Kernel: Восстановление позиций вершин из метрики g_ij
+// (итерационная минимизация метрической ошибки)
+__global__ void reconstruct_vertices_from_metric_kernel(
+    Vec3* vertices,
+    const float* target_edge_lengths,
+    const int* edge_vertex_map,
+    float* position_corrections,  // OUTPUT: Δv_i
+    int num_edges,
+    int num_vertices
+) {
+    int vid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (vid >= num_vertices) return;
+    
+    Vec3 correction(0, 0, 0);
+    int neighbor_count = 0;
+    
+    // Для каждого инцидентного ребра
+    for (int eid = 0; eid < num_edges; eid++) {
+        int v1 = edge_vertex_map[eid * 2];
+        int v2 = edge_vertex_map[eid * 2 + 1];
+        
+        if (v1 != vid && v2 != vid) continue;
+        
+        int neighbor = (v1 == vid) ? v2 : v1;
+        
+        Vec3 current_edge = vertices[neighbor] - vertices[vid];
+        float current_length = current_edge.length();
+        float target_length = target_edge_lengths[eid];
+        
+        // Коррекция для приведения к целевой длине
+        if (current_length > 1e-8f) {
+            Vec3 direction = current_edge.normalized();
+            float error = target_length - current_length;
+            correction = correction + direction * (error * 0.5f);
+            neighbor_count++;
+        }
+    }
+    
+    if (neighbor_count > 0) {
+        correction = correction * (1.0f / neighbor_count);
+    }
+    
+    // Сохранить коррекцию
+    position_corrections[vid * 3 + 0] = correction.x;
+    position_corrections[vid * 3 + 1] = correction.y;
+    position_corrections[vid * 3 + 2] = correction.z;
+}
+
+__global__ void apply_vertex_corrections_kernel(
+    Vec3* vertices,
+    const float* position_corrections,
+    const bool* is_boundary,
+    float damping,
+    int num_vertices
+) {
+    int vid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (vid >= num_vertices) return;
+    
+    // Граничные вершины не двигаются
+    if (is_boundary[vid]) return;
+    
+    Vec3 correction(
+        position_corrections[vid * 3 + 0],
+        position_corrections[vid * 3 + 1],
+        position_corrections[vid * 3 + 2]
+    );
+    
+    vertices[vid] = vertices[vid] + correction * damping;
+}
+
+// ============================================================================
+// CPU класс: Edge-based Ricci Flow Engine
+// ============================================================================
+
+class EdgeBasedRicciFlow {
+private:
+    GeometricState* state;
+    
+    // GPU буферы
+    float* d_edge_lengths;
+    float* d_edge_curvatures;
+    int* d_edge_face_map;
+    int* d_edge_vertex_map;
+    float* d_position_corrections;
+    bool* d_is_boundary;
+    
+    bool gpu_initialized;
+    
+    // Параметры
+    int max_reconstruction_iterations;
+    float reconstruction_damping;
+    
+public:
+    EdgeBasedRicciFlow(GeometricState* s) : state(s), gpu_initialized(false) {
+        max_reconstruction_iterations = 10;
+        reconstruction_damping = 0.5f;
+    }
+    
+    ~EdgeBasedRicciFlow() {
+        cleanup_gpu();
+    }
+    
+    void initialize_gpu() {
+        if (gpu_initialized) return;
+        
+        int num_edges = state->edge_lengths.size();
+        int num_verts = state->mesh->vertices.size();
+        
+        // Выделение памяти
+        CUDA_CHECK(cudaMalloc(&d_edge_lengths, num_edges * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_edge_curvatures, num_edges * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_edge_face_map, num_edges * 2 * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_edge_vertex_map, num_edges * 2 * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_position_corrections, num_verts * 3 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_is_boundary, num_verts * sizeof(bool)));
+        
+        // Построение edge → face/vertex карт
+        build_edge_topology_maps();
+        
+        gpu_initialized = true;
+    }
+    
+    void cleanup_gpu() {
+        if (!gpu_initialized) return;
+        
+        cudaFree(d_edge_lengths);
+        cudaFree(d_edge_curvatures);
+        cudaFree(d_edge_face_map);
+        cudaFree(d_edge_vertex_map);
+        cudaFree(d_position_corrections);
+        cudaFree(d_is_boundary);
+        
+        gpu_initialized = false;
+    }
+    
+    void build_edge_topology_maps() {
+        int num_edges = state->edge_lengths.size();
+        
+        std::vector<int> edge_face_map(num_edges * 2, -1);
+        std::vector<int> edge_vertex_map(num_edges * 2);
+        
+        // Заполнить карты на CPU
+        for (const auto& pair : state->edge_index_map) {
+            int va = pair.first.first;
+            int vb = pair.first.second;
+            int eid = pair.second;
+            
+            edge_vertex_map[eid * 2] = va;
+            edge_vertex_map[eid * 2 + 1] = vb;
+            
+            // Найти инцидентные грани
+            int face_count = 0;
+            for (size_t fid = 0; fid < state->mesh->faces.size(); fid++) {
+                const Face& f = state->mesh->faces[fid];
+                bool has_va = false, has_vb = false;
+                
+                for (int k = 0; k < 3; k++) {
+                    if (f.v[k] == va) has_va = true;
+                    if (f.v[k] == vb) has_vb = true;
+                }
+                
+                if (has_va && has_vb) {
+                    edge_face_map[eid * 2 + face_count] = fid;
+                    face_count++;
+                    if (face_count >= 2) break;
+                }
+            }
+        }
+        
+        // Загрузка на GPU
+        CUDA_CHECK(cudaMemcpy(d_edge_face_map, edge_face_map.data(),
+                   num_edges * 2 * sizeof(int), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_edge_vertex_map, edge_vertex_map.data(),
+                   num_edges * 2 * sizeof(int), cudaMemcpyHostToDevice));
+        
+        // Флаги границы
+        std::vector<bool> boundary_flags(state->mesh->vertices.size());
+        for (size_t i = 0; i < state->mesh->vertices.size(); i++) {
+            boundary_flags[i] = state->mesh->vertices[i].is_boundary;
+        }
+        CUDA_CHECK(cudaMemcpy(d_is_boundary, boundary_flags.data(),
+                   boundary_flags.size() * sizeof(bool), cudaMemcpyHostToDevice));
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Основной шаг потока
+    // ────────────────────────────────────────────────────────────────────
+    void flow_step(float dt) {
+        if (!gpu_initialized) {
+            initialize_gpu();
+        }
+        
+        int num_edges = state->edge_lengths.size();
+        int num_verts = state->mesh->vertices.size();
+        
+        // 1. Загрузка текущей метрики на GPU
+        CUDA_CHECK(cudaMemcpy(d_edge_lengths, state->edge_lengths.data(),
+                   num_edges * sizeof(float), cudaMemcpyHostToDevice));
+        
+        // 2. Вычисление кривизн рёбер
+        int blockSize = 256;
+        int gridSize = (num_edges + blockSize - 1) / blockSize;
+        
+        compute_edge_curvature_kernel<<<gridSize, blockSize>>>(
+            state->mesh->d_vertices,
+            state->mesh->d_faces,
+            d_edge_face_map,
+            d_edge_vertex_map,
+            d_edge_curvatures,
+            num_edges
+        );
+        CUDA_CHECK(cudaGetLastError());
+        
+        // 3. Обновление метрики
+        update_edge_metric_kernel<<<gridSize, blockSize>>>(
+            d_edge_lengths,
+            d_edge_curvatures,
+            dt,
+            num_edges
+        );
+        CUDA_CHECK(cudaGetLastError());
+        
+        // 4. Восстановление позиций вершин из новой метрики
+        // (итерационная минимизация метрической ошибки)
+        for (int iter = 0; iter < max_reconstruction_iterations; iter++) {
+            int vGridSize = (num_verts + blockSize - 1) / blockSize;
+            
+            reconstruct_vertices_from_metric_kernel<<<vGridSize, blockSize>>>(
+                state->mesh->d_vertices,
+                d_edge_lengths,
+                d_edge_vertex_map,
+                d_position_corrections,
+                num_edges,
+                num_verts
+            );
+            
+            apply_vertex_corrections_kernel<<<vGridSize, blockSize>>>(
+                state->mesh->d_vertices,
+                d_position_corrections,
+                d_is_boundary,
+                reconstruction_damping,
+                num_verts
+            );
+            
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        
+        // 5. Загрузка результатов обратно
+        CUDA_CHECK(cudaMemcpy(state->edge_lengths.data(), d_edge_lengths,
+                   num_edges * sizeof(float), cudaMemcpyDeviceToHost));
+        
+        state->mesh->download_from_gpu();
+        
+        // 6. Обновление времени
+        state->current_time += dt;
+        state->iteration++;
+        state->timestep_history.push_back(dt);
+    }
+    
+    // ────────────────────────────────────────────────────────────────────
+    // Полный цикл до сходимости
+    // ────────────────────────────────────────────────────────────────────
+    void solve(int max_iterations = 100) {
+        std::cout << "\n╔════════════════════════════════════════════╗" << std::endl;
+        std::cout << "║   Edge-based Ricci Flow Solver            ║" << std::endl;
+        std::cout << "╚════════════════════════════════════════════╝\n" << std::endl;
+        
+        float dt = state->timestep;
+        const float dt_min = 1e-4f;
+        const float dt_max = 0.1f;
+        const float increase_factor = 1.05f;
+        const float decrease_factor = 0.9f;
+        
+        for (int iter = 0; iter < max_iterations; iter++) {
+            // Вычисление кривизн (через CurvatureCalculator)
+            CurvatureCalculatorCUDA curv_calc(state->mesh);
+            CurvatureData curv_data = curv_calc.compute_curvatures();
+            state->update_curvature_fields(curv_data);
+            
+            // Вычисление энергии
+            state->compute_energy();
+            
+            // Детекция событий
+            state->detect_events();
+            
+            // Логирование
+            if (iter % 10 == 0) {
+                std::cout << "Iter " << iter << ": "
+                          << "E=" << state->energy_total << ", "
+                          << "dt=" << dt << ", "
+                          << "events=" << state->events.size() << std::endl;
+            }
+            
+            // Проверка сходимости
+            if (state->check_convergence()) {
+                std::cout << "\n✓ Converged at iteration " << iter << std::endl;
+                break;
+            }
+            
+            // Адаптивный шаг
+            if (iter > 0) {
+                float E_prev = state->energy_history[state->energy_history.size() - 2];
+                float E_curr = state->energy_total;
+                
+                if (E_curr < E_prev && state->events.empty()) {
+                    dt = std::min(dt * increase_factor, dt_max);
+                } else {
+                    dt = std::max(dt * decrease_factor, dt_min);
+                }
+            }
+            
+            state->timestep = dt;
+            
+            // Шаг потока
+            flow_step(dt);
+        }
+        
+        state->print_state("Final");
+    }
+};
+
+// ============================================================================
+// Вспомогательная функция для быстрого использования
+// ============================================================================
+
+void apply_edge_based_ricci_flow(GeometricState& state, int max_iterations = 100) {
+    EdgeBasedRicciFlow flow(&state);
+    flow.solve(max_iterations);
+}
+
+/*
+╔═══════════════════════════════════════════════════════════════════════╗
+║                  EDGE-BASED RICCI FLOW THEORY                         ║
+╚═══════════════════════════════════════════════════════════════════════╝
+
+Математическая формализация:
+
+1. Состояние: g_t: E → ℝ₊ (метрика на рёбрах)
+
+2. Эволюция: ∂g_ij/∂t = -κ_ij · g_ij
+
+3. Дискретная кривизна ребра:
+   κ_ij = π - (θ_ij^L + θ_ij^R)
+   
+   где θ^L, θ^R — углы в левом/правом треугольниках
+
+4. Численная схема:
+   g_ij^(n+1) = g_ij^n · exp(-δt · κ_ij^n)
+
+5. Свойства:
+   • Сохранение топологии M = const
+   • Градиентный поток: ∂E/∂t < 0
+   • Сходимость к равномерной метрике (при отсутствии сингулярностей)
+
+6. Отличия от Vertex-based:
+   • Состояние = метрика, а не координаты
+   • Прямое управление длинами рёбер
+   • Требуется реконструкция позиций вершин
+
+Применение:
+   • Конформная геометрия
+   • Flat development (развёртки)
+   • Texture mapping optimization
+   • UV-параметризация
+
+╚═══════════════════════════════════════════════════════════════════════╝
+*/
